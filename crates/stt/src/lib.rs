@@ -1,6 +1,7 @@
 //! STT backend trait + two streaming implementations:
 //! [`assemblyai::AssemblyAi`] (Universal-3.6 Pro Realtime, the default)
-//! and [`deepgram::Deepgram`] (Nova-3, the fallback).
+//! and [`deepgram::Deepgram`] (Nova-3). [`failover::Failover`] drives them:
+//! when the chosen one fails, the press goes to the other.
 //!
 //! Both implement the async [`Stt`] trait with a press/release-driven
 //! session model:
@@ -9,8 +10,8 @@
 //!   start() ───► connection task + first session open
 //!   begin_session()
 //!     send_audio(frame) × N            (40 frames/sec × press duration)
-//!   end_session(timeout)  ─► Final transcript (waits for the server's
-//!                            reply to its finalize request; `timeout`
+//!   end_session(patience) ─► Final transcript (waits for the server's
+//!                            reply to its finalize request; `patience`
 //!                            is only a safety net)
 //!   stop()  (on app shutdown)
 //! ```
@@ -18,16 +19,18 @@
 #![forbid(unsafe_code)]
 
 pub mod assemblyai;
+mod connection;
 pub mod deepgram;
+pub mod failover;
 
-#[cfg(test)]
-mod test_support;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support;
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use thiserror::Error;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 /// Events the active backend pushes to the app independently of any
 /// individual press (connection loss, recovery, async errors). Per-session
@@ -49,6 +52,53 @@ pub enum BackendEvent {
 pub struct SessionResult {
     pub transcript: String,
     pub finalize_latency: Duration,
+    /// The service finished the press. When false its answer never came,
+    /// and `transcript` is only what had arrived.
+    pub complete: bool,
+}
+
+/// How long [`Stt::end_session`] waits before giving up.
+#[derive(Debug, Clone, Copy)]
+pub struct Patience {
+    /// For a service that has not reacted to the press at all.
+    pub silent: Duration,
+    /// For the final text of a press it is working on.
+    pub total: Duration,
+}
+
+/// Why a service could not turn speech into text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fault {
+    /// It reported an error, dropped the connection or cannot be reached.
+    NotAnswering,
+    KeyRefused,
+    NoCredit,
+}
+
+impl Fault {
+    pub(crate) fn from_http(status: u16) -> Self {
+        match status {
+            401 | 403 => Fault::KeyRefused,
+            402 => Fault::NoCredit,
+            _ => Fault::NotAnswering,
+        }
+    }
+
+    /// Worth trying again without the user changing anything?
+    pub fn is_temporary(self) -> bool {
+        self == Fault::NotAnswering
+    }
+}
+
+/// How a service is doing, as seen by its connection.
+#[derive(Debug, Clone, Default)]
+pub struct Health {
+    /// Failed connections and sessions so far.
+    pub failures: u64,
+    /// What went wrong last; cleared once the service has worked.
+    pub fault: Option<Fault>,
+    /// No new connection is tried before this.
+    pub retry_at: Option<Instant>,
 }
 
 #[derive(Debug, Error)]
@@ -84,12 +134,19 @@ pub trait Stt: Send + Sync {
     async fn send_audio(&self, pcm: &[u8]);
 
     /// Ask the server to finalize the press and wait for its final text
-    /// (never a partial hypothesis). `timeout` is a safety net for a
+    /// (never a partial hypothesis). `patience` is a safety net for a
     /// reply that never comes; then the best text so far is returned.
-    /// Called on F9 release.
-    async fn end_session(&self, timeout: Duration) -> SessionResult;
+    /// Called on F9 release. Dropping the future gives the press up.
+    async fn end_session(&self, patience: Patience) -> SessionResult;
 
-    /// Tear down the connection / unload the model. Called on app stop.
+    /// The best text of the current press so far.
+    fn text_so_far(&self) -> String;
+
+    /// Failures are published here.
+    fn health(&self) -> watch::Receiver<Health>;
+
+    /// Close the connection and wait until it is closed. Called on app
+    /// stop and when the other service takes over; `start` opens it again.
     async fn stop(&self);
 }
 

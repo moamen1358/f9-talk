@@ -1,10 +1,9 @@
 //! Deepgram Nova-3 streaming over `tokio-tungstenite`.
 //!
-//! Mirrors the auto-reconnect logic shipped in v0.3.1
-//! (`f9_talk/stt/deepgram.py:_reconnect_loop`):
-//! - Persistent WS, kept alive across many F9 presses.
-//! - Auto-reconnect on close + on three consecutive send failures.
-//! - `stop()` sets a shutdown flag so clean teardown won't trigger reconnect spam.
+//! Deepgram bills the audio sent, not the time a socket is open, so as the
+//! chosen service it keeps one socket open across F9 presses, kept alive.
+//! Standing in for the other service it closes after `warm_secs` without a
+//! press. Connecting and reconnecting live in `connection`.
 //!
 //! Wire protocol (Listen WebSocket API):
 //! - URL: `wss://api.deepgram.com/v1/listen?<params>`
@@ -19,26 +18,22 @@
 //! - Nova-3 boosts words with `keyterm=`; the older `keywords=` param is
 //!   rejected with HTTP 400 on Nova-3, so it is never sent.
 
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use futures_util::{SinkExt, StreamExt};
 use parking_lot::Mutex;
 use serde::Deserialize;
-use tokio::sync::{mpsc, oneshot};
-use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-use tokio_tungstenite::tungstenite::{http::HeaderValue, Message};
-use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
-use tracing::{debug, info, trace, warn};
+use tokio::sync::{mpsc, watch, Notify};
+use tracing::{debug, trace, warn};
 use url::Url;
 
-use crate::{BackendEvent, SessionResult, Stt, SttError, STT_SAMPLE_RATE};
+use f9_talk_core::FRAME_BYTES;
+
+use crate::connection::{Heard, Link, Protocol};
+use crate::{BackendEvent, Fault, Health, Patience, SessionResult, Stt, SttError, STT_SAMPLE_RATE};
 
 pub const DEFAULT_ENDPOINT: &str = "wss://api.deepgram.com/v1/listen";
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(8);
-const RECONNECT_INITIAL: Duration = Duration::from_secs(1);
-const RECONNECT_CAP: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -48,6 +43,8 @@ pub struct Config {
     pub language: String,
     /// Names and jargon to boost (`keyterm` query param).
     pub keyterms: Vec<String>,
+    /// Seconds the socket stays open after a press. 0 = always open.
+    pub warm_secs: u64,
 }
 
 impl Default for Config {
@@ -57,327 +54,213 @@ impl Default for Config {
             model: "nova-3".into(),
             language: "en".into(),
             keyterms: vec![],
+            warm_secs: 0,
         }
+    }
+}
+
+fn build_url(cfg: &Config) -> Result<Url, SttError> {
+    let mut u = Url::parse(&cfg.endpoint).map_err(|e| SttError::Internal(e.to_string()))?;
+    {
+        let mut q = u.query_pairs_mut();
+        q.append_pair("model", &cfg.model);
+        q.append_pair("language", &cfg.language);
+        q.append_pair("encoding", "linear16");
+        q.append_pair("sample_rate", &STT_SAMPLE_RATE.to_string());
+        q.append_pair("channels", "1");
+        q.append_pair("interim_results", "false");
+        q.append_pair("smart_format", "true");
+        q.append_pair("punctuate", "true");
+        // Measured 2026-10-02: a 1.6 s pause splits the sentence at any
+        // endpointing value (25, 100, 300, false), and 100 or 300 with
+        // keyterms make Nova-3 Title-Case a whole segment ("To Open A
+        // Pull Request"), so 25 stays.
+        q.append_pair("endpointing", "25");
+        q.append_pair("no_delay", "true");
+        for term in &cfg.keyterms {
+            q.append_pair("keyterm", term);
+        }
+    }
+    Ok(u)
+}
+
+/// What Deepgram has said about the current press.
+#[derive(Debug, Default)]
+struct PressState {
+    finals: Vec<String>,
+    finalize_sent: bool,
+    /// The reply to Finalize is in, so every final of the press is too.
+    done: bool,
+}
+
+/// The Deepgram side of the shared [`crate::connection`].
+struct Wire {
+    api_key: String,
+    press: Mutex<PressState>,
+    changed: Notify,
+}
+
+impl Protocol for Wire {
+    fn name(&self) -> &'static str {
+        "deepgram"
+    }
+
+    fn auth(&self) -> String {
+        format!("Token {}", self.api_key)
+    }
+
+    fn chunk_bytes(&self) -> usize {
+        FRAME_BYTES
+    }
+
+    fn keepalive(&self) -> Duration {
+        KEEPALIVE_INTERVAL
+    }
+
+    fn finalize(&self) -> &'static str {
+        r#"{"type":"Finalize"}"#
+    }
+
+    fn goodbye(&self) -> &'static str {
+        r#"{"type":"CloseStream"}"#
+    }
+
+    fn on_open(&self) {
+        *self.press.lock() = PressState::default();
+    }
+
+    fn on_finalize_sent(&self) {
+        self.press.lock().finalize_sent = true;
+    }
+
+    fn on_text(&self, text: &str) -> Heard {
+        let fin = match parse_message(text) {
+            DgHeard::Final(fin) => fin,
+            DgHeard::Error(e) => {
+                return Heard::Failed(Fault::NotAnswering, format!("server error: {e}"));
+            }
+            DgHeard::Other => {
+                // Non-JSON, partial, or otherwise uninteresting: log at trace
+                // so debug logs don't get spammed by every interim Result.
+                trace!("dg: skipped payload: {text:?}");
+                return Heard::Noted;
+            }
+        };
+        let mut st = self.press.lock();
+        if let Some(transcript) = fin.transcript {
+            debug!(
+                "dg final: {transcript:?} (from_finalize={})",
+                fin.from_finalize
+            );
+            st.finals.push(transcript);
+        }
+        // The reply to this press's Finalize: every final for its audio is in.
+        if fin.from_finalize && st.finalize_sent {
+            st.done = true;
+            self.changed.notify_one();
+        }
+        Heard::Answer
+    }
+
+    fn is_last(&self, _text: &str) -> bool {
+        false // it closes the socket itself
+    }
+
+    fn on_close(&self, _code: u16, _reason: &str) -> Option<Fault> {
+        Some(Fault::NotAnswering)
     }
 }
 
 pub struct Deepgram {
-    api_key: String,
-    cfg: Config,
-    state: Arc<SharedState>,
-    cmd_tx: Mutex<Option<mpsc::Sender<Cmd>>>,
-}
-
-struct SharedState {
-    recording: Mutex<bool>,
-    session_finals: Mutex<Vec<String>>,
-    /// One-shot signal published by `handle_text` when the reply to this
-    /// press's Finalize (`from_finalize: true`) arrives. Per-session:
-    /// replaced at the start of every end_session() call so a late reply
-    /// from a previous press can never wake the next press's await early.
-    final_signal: Mutex<Option<oneshot::Sender<()>>>,
-    shutting_down: std::sync::atomic::AtomicBool,
-    /// True once the current attempt's `connect_async` has succeeded.
-    /// The reconnect loop reads this to decide whether to apply
-    /// exponential backoff: a session that was healthy and then dropped
-    /// (network blip, server restart, idle timeout) reconnects at
-    /// `RECONNECT_INITIAL` instead of doubling forever.
-    had_successful_connect: std::sync::atomic::AtomicBool,
-}
-
-enum Cmd {
-    Audio(Vec<u8>),
-    Finalize,
-    Stop,
+    link: Link<Wire>,
 }
 
 impl Deepgram {
-    pub fn new(api_key: impl Into<String>, cfg: Config) -> Self {
-        Self {
-            api_key: api_key.into(),
-            cfg,
-            state: Arc::new(SharedState {
-                recording: Mutex::new(false),
-                session_finals: Mutex::new(Vec::new()),
-                final_signal: Mutex::new(None),
-                shutting_down: std::sync::atomic::AtomicBool::new(false),
-                had_successful_connect: std::sync::atomic::AtomicBool::new(false),
-            }),
-            cmd_tx: Mutex::new(None),
+    pub fn new(api_key: impl Into<String>, cfg: Config) -> Result<Self, SttError> {
+        let api_key = api_key.into();
+        if api_key.is_empty() {
+            return Err(SttError::MissingKey("DEEPGRAM_API_KEY"));
         }
-    }
-
-    fn build_url(&self) -> Result<Url, SttError> {
-        let mut u =
-            Url::parse(&self.cfg.endpoint).map_err(|e| SttError::Internal(e.to_string()))?;
-        {
-            let mut q = u.query_pairs_mut();
-            q.append_pair("model", &self.cfg.model);
-            q.append_pair("language", &self.cfg.language);
-            q.append_pair("encoding", "linear16");
-            q.append_pair("sample_rate", &STT_SAMPLE_RATE.to_string());
-            q.append_pair("channels", "1");
-            q.append_pair("interim_results", "false");
-            q.append_pair("smart_format", "true");
-            q.append_pair("punctuate", "true");
-            // Measured 2026-10-02: a 1.6 s pause splits the sentence at any
-            // endpointing value (25, 100, 300, false), and 100 or 300 with
-            // keyterms make Nova-3 Title-Case a whole segment ("To Open A
-            // Pull Request"), so 25 stays.
-            q.append_pair("endpointing", "25");
-            q.append_pair("no_delay", "true");
-            for term in &self.cfg.keyterms {
-                q.append_pair("keyterm", term);
-            }
-        }
-        Ok(u)
+        let wire = Wire {
+            api_key,
+            press: Mutex::new(PressState::default()),
+            changed: Notify::new(),
+        };
+        let warm = (cfg.warm_secs > 0).then(|| Duration::from_secs(cfg.warm_secs));
+        Ok(Self {
+            link: Link::new(wire, build_url(&cfg)?, warm),
+        })
     }
 }
 
 #[async_trait]
 impl Stt for Deepgram {
     fn name(&self) -> &'static str {
-        "deepgram"
+        self.link.proto.name()
     }
 
     async fn start(&self, events: mpsc::Sender<BackendEvent>) -> Result<(), SttError> {
-        if self.api_key.is_empty() {
-            return Err(SttError::MissingKey("DEEPGRAM_API_KEY"));
-        }
-        let url = self.build_url()?;
-        let (cmd_tx, cmd_rx) = mpsc::channel::<Cmd>(256);
-        *self.cmd_tx.lock() = Some(cmd_tx);
-
-        let api_key = self.api_key.clone();
-        let state = self.state.clone();
-        state
-            .shutting_down
-            .store(false, std::sync::atomic::Ordering::Relaxed);
-
-        tokio::spawn(reconnect_loop(api_key, url, cmd_rx, events, state));
-        Ok(())
+        self.link.start(events)
     }
 
     async fn begin_session(&self) {
-        *self.state.recording.lock() = true;
-        self.state.session_finals.lock().clear();
-        // Drop any sender from a previous end_session - late finals
-        // from the prior press will find None and silently drop.
-        *self.state.final_signal.lock() = None;
+        *self.link.proto.press.lock() = PressState::default();
+        self.link.begin();
     }
 
     async fn send_audio(&self, pcm: &[u8]) {
-        if !*self.state.recording.lock() {
-            return;
-        }
-        let Some(tx) = self.cmd_tx.lock().clone() else {
-            return;
-        };
-        // Try-send so a stalled WS doesn't block the audio thread.
-        let _ = tx.try_send(Cmd::Audio(pcm.to_vec()));
+        self.link.audio(pcm);
     }
 
-    async fn end_session(&self, timeout: Duration) -> SessionResult {
+    /// Wait for the reply to Finalize: Deepgram sends it after every
+    /// segment final of this press's audio (also when it heard nothing),
+    /// so once it lands the transcript is complete. Segment finals that
+    /// land first (a pause mid-sentence) do not end the wait.
+    async fn end_session(&self, patience: Patience) -> SessionResult {
         let started = Instant::now();
-        // Install a fresh oneshot signal BEFORE flipping recording=false.
-        // Otherwise a final that lands between recording=false and the
-        // signal install would be lost (no waker).
-        let (signal_tx, signal_rx) = oneshot::channel();
-        *self.state.final_signal.lock() = Some(signal_tx);
-        *self.state.recording.lock() = false;
-
-        if let Some(tx) = self.cmd_tx.lock().clone() {
-            let _ = tx.try_send(Cmd::Finalize);
+        let wire = &self.link.proto;
+        let mut end = self.link.finalize();
+        loop {
+            // Register interest before reading the state so a reply that
+            // lands in between still wakes us.
+            let changed = wire.changed.notified();
+            let (done, heard) = {
+                let st = wire.press.lock();
+                (st.done, !st.finals.is_empty())
+            };
+            if done {
+                end.answered = true;
+                break;
+            }
+            let limit = if heard {
+                patience.total
+            } else {
+                patience.silent.min(patience.total)
+            };
+            let deadline = started + limit;
+            if Instant::now() >= deadline {
+                warn!("deepgram: no Finalize reply within {limit:?}");
+                break;
+            }
+            let _ = tokio::time::timeout_at(deadline.into(), changed).await;
         }
-
-        // Wait for the reply to Finalize: Deepgram sends it after every
-        // segment final of this press's audio, so once it lands the
-        // transcript is complete. Segment finals that land first (he
-        // paused mid-sentence) do not end the wait. `timeout` is only a
-        // safety net for a lost reply; then we return what we have.
-        if tokio::time::timeout(timeout, signal_rx).await.is_err() {
-            warn!(
-                "deepgram: no Finalize reply within {timeout:?}; typing the finals received so far"
-            );
-        }
-        // Drop the slot so a late final from THIS session doesn't
-        // wake the next press.
-        *self.state.final_signal.lock() = None;
-
-        let transcript = self
-            .state
-            .session_finals
-            .lock()
-            .join(" ")
-            .trim()
-            .to_string();
         SessionResult {
-            transcript,
+            transcript: self.text_so_far(),
             finalize_latency: started.elapsed(),
+            complete: end.answered,
         }
+    }
+
+    fn text_so_far(&self) -> String {
+        self.link.proto.press.lock().finals.join(" ")
+    }
+
+    fn health(&self) -> watch::Receiver<Health> {
+        self.link.health()
     }
 
     async fn stop(&self) {
-        self.state
-            .shutting_down
-            .store(true, std::sync::atomic::Ordering::Relaxed);
-        if let Some(tx) = self.cmd_tx.lock().clone() {
-            let _ = tx.try_send(Cmd::Stop);
-        }
-    }
-}
-
-async fn reconnect_loop(
-    api_key: String,
-    url: Url,
-    mut cmd_rx: mpsc::Receiver<Cmd>,
-    events: mpsc::Sender<BackendEvent>,
-    state: Arc<SharedState>,
-) {
-    let mut backoff = RECONNECT_INITIAL;
-    let mut have_been_connected_once = false;
-    loop {
-        if state
-            .shutting_down
-            .load(std::sync::atomic::Ordering::Relaxed)
-        {
-            return;
-        }
-        let outcome = run_connection(&api_key, &url, &mut cmd_rx, &state).await;
-        // If the previous attempt got far enough to actually open the
-        // socket, treat the next reconnect as fresh - backoff is for
-        // genuine connect failures, not for an in-flight session that
-        // dropped after working.
-        let was_healthy = state
-            .had_successful_connect
-            .swap(false, std::sync::atomic::Ordering::Relaxed);
-        match outcome {
-            ConnectionEnd::Stop => return,
-            ConnectionEnd::Closed => {
-                if state
-                    .shutting_down
-                    .load(std::sync::atomic::Ordering::Relaxed)
-                {
-                    return;
-                }
-                let _ = events
-                    .send(BackendEvent::SocketLost(
-                        "deepgram socket closed; reconnecting".into(),
-                    ))
-                    .await;
-            }
-            ConnectionEnd::Error(e) => {
-                let _ = events.send(BackendEvent::Error(e)).await;
-            }
-        }
-
-        if was_healthy {
-            backoff = RECONNECT_INITIAL;
-        }
-        tokio::time::sleep(backoff).await;
-        backoff = (backoff * 2).min(RECONNECT_CAP);
-        if state
-            .shutting_down
-            .load(std::sync::atomic::Ordering::Relaxed)
-        {
-            return;
-        }
-
-        // Reconnected indicator on next successful run.
-        if have_been_connected_once {
-            let _ = events.send(BackendEvent::SocketBack).await;
-        }
-        have_been_connected_once = true;
-    }
-}
-
-#[derive(Debug)]
-enum ConnectionEnd {
-    Stop,
-    Closed,
-    Error(String),
-}
-
-async fn run_connection(
-    api_key: &str,
-    url: &Url,
-    cmd_rx: &mut mpsc::Receiver<Cmd>,
-    state: &Arc<SharedState>,
-) -> ConnectionEnd {
-    let mut req = match url.as_str().into_client_request() {
-        Ok(r) => r,
-        Err(e) => return ConnectionEnd::Error(format!("bad request: {e}")),
-    };
-    let auth = match HeaderValue::from_str(&format!("Token {api_key}")) {
-        Ok(v) => v,
-        Err(e) => return ConnectionEnd::Error(format!("bad auth header: {e}")),
-    };
-    req.headers_mut().insert("Authorization", auth);
-
-    let stream = match connect_async(req).await {
-        Ok((s, _resp)) => s,
-        Err(e) => return ConnectionEnd::Error(format!("connect: {e}")),
-    };
-    info!("Deepgram socket open (model query in URL)");
-    state
-        .had_successful_connect
-        .store(true, std::sync::atomic::Ordering::Relaxed);
-
-    let outcome = pump_messages(stream, cmd_rx, state).await;
-    info!("Deepgram socket closed: {outcome:?}");
-    outcome
-}
-
-async fn pump_messages(
-    stream: WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>,
-    cmd_rx: &mut mpsc::Receiver<Cmd>,
-    state: &Arc<SharedState>,
-) -> ConnectionEnd {
-    let (mut sink, mut source) = stream.split();
-    let mut keepalive_tick = tokio::time::interval(KEEPALIVE_INTERVAL);
-    keepalive_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let _ = keepalive_tick.tick().await; // skip the immediate fire
-
-    loop {
-        tokio::select! {
-            biased;
-            cmd = cmd_rx.recv() => {
-                match cmd {
-                    Some(Cmd::Audio(bytes)) => {
-                        if let Err(e) = sink.send(Message::Binary(bytes.into())).await {
-                            return ConnectionEnd::Error(format!("audio send: {e}"));
-                        }
-                    }
-                    Some(Cmd::Finalize) => {
-                        if let Err(e) = sink.send(Message::Text(r#"{"type":"Finalize"}"#.into())).await {
-                            warn!("Finalize send failed: {e}");
-                        }
-                    }
-                    Some(Cmd::Stop) => {
-                        let _ = sink.send(Message::Text(r#"{"type":"CloseStream"}"#.into())).await;
-                        return ConnectionEnd::Stop;
-                    }
-                    None => return ConnectionEnd::Stop,
-                }
-            }
-            msg = source.next() => {
-                match msg {
-                    Some(Ok(Message::Text(t))) => handle_text(&t, state),
-                    Some(Ok(Message::Binary(_))) => {} // ignored
-                    Some(Ok(Message::Ping(p))) => { let _ = sink.send(Message::Pong(p)).await; }
-                    Some(Ok(Message::Pong(_))) => {}
-                    Some(Ok(Message::Close(_))) | Some(Ok(Message::Frame(_))) | None => {
-                        return ConnectionEnd::Closed;
-                    }
-                    Some(Err(e)) => return ConnectionEnd::Error(format!("ws read: {e}")),
-                }
-            }
-            _ = keepalive_tick.tick() => {
-                if let Err(e) = sink.send(Message::Text(r#"{"type":"KeepAlive"}"#.into())).await {
-                    return ConnectionEnd::Error(format!("keepalive send: {e}"));
-                }
-            }
-        }
+        self.link.stop().await;
     }
 }
 
@@ -388,6 +271,7 @@ struct DgMessage {
     is_final: Option<bool>,
     from_finalize: Option<bool>,
     channel: Option<DgChannel>,
+    description: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -408,61 +292,49 @@ struct DgFinal {
     from_finalize: bool,
 }
 
-/// Parse one Deepgram text frame. Returns `None` for non-`Results`
-/// messages, partials (`is_final=false`) and unparseable JSON. A final
-/// with an empty transcript still comes back (as `transcript: None`)
-/// because the Finalize reply for a silent press is exactly that. Pure:
-/// used both by the live message handler and unit tests.
-fn parse_final(text: &str) -> Option<DgFinal> {
-    let parsed: DgMessage = serde_json::from_str(text).ok()?;
-    if parsed.msg_type.as_deref() != Some("Results") {
-        return None;
-    }
-    if !parsed.is_final.unwrap_or(false) {
-        return None;
+#[derive(Debug, PartialEq)]
+enum DgHeard {
+    Final(DgFinal),
+    Error(String),
+    /// Partials (`is_final=false`), metadata, unparseable JSON.
+    Other,
+}
+
+/// Parse one Deepgram text frame. A final with an empty transcript still
+/// comes back (as `transcript: None`) because the Finalize reply for a
+/// silent press is exactly that. Pure: used both by the live message
+/// handler and unit tests.
+fn parse_message(text: &str) -> DgHeard {
+    let Ok(parsed) = serde_json::from_str::<DgMessage>(text) else {
+        return DgHeard::Other;
+    };
+    match parsed.msg_type.as_deref() {
+        Some("Results") if parsed.is_final.unwrap_or(false) => {}
+        Some("Error") => return DgHeard::Error(parsed.description.unwrap_or_default()),
+        _ => return DgHeard::Other,
     }
     let transcript = parsed
         .channel
         .and_then(|c| c.alternatives.into_iter().next())
         .map(|alt| alt.transcript.trim().to_string())
         .filter(|t| !t.is_empty());
-    Some(DgFinal {
+    DgHeard::Final(DgFinal {
         transcript,
         from_finalize: parsed.from_finalize.unwrap_or(false),
     })
 }
 
-fn handle_text(text: &str, state: &Arc<SharedState>) {
-    let Some(fin) = parse_final(text) else {
-        // Non-JSON, partial, or otherwise uninteresting: log at trace
-        // so debug logs don't get spammed by every interim Result.
-        trace!("dg: skipped payload: {text:?}");
-        return;
-    };
-
-    if let Some(transcript) = fin.transcript {
-        debug!(
-            "dg final: {transcript:?} (from_finalize={})",
-            fin.from_finalize
-        );
-        state.session_finals.lock().push(transcript);
-    }
-
-    if fin.from_finalize && !*state.recording.lock() {
-        // The reply to this press's Finalize: every final for its audio
-        // is in. Wake the waiter via the per-session oneshot, if it's
-        // still installed. Replies after end_session has already
-        // returned find None and silently drop.
-        if let Some(tx) = state.final_signal.lock().take() {
-            let _ = tx.send(());
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{spawn_mock, text_after, MockIn};
+    use crate::test_support::{patience, spawn_mock, text_after, MockIn};
+
+    fn parse_final(text: &str) -> Option<DgFinal> {
+        match parse_message(text) {
+            DgHeard::Final(f) => Some(f),
+            _ => None,
+        }
+    }
 
     fn final_json(transcript: &str, from_finalize: bool) -> String {
         format!(
@@ -495,7 +367,8 @@ mod tests {
                 endpoint: server.url.clone(),
                 ..Config::default()
             },
-        );
+        )
+        .unwrap();
         let (tx, _rx) = mpsc::channel(8);
         dg.start(tx).await.unwrap();
         while server.connection_count() == 0 {
@@ -507,7 +380,7 @@ mod tests {
         for _ in 0..10 {
             dg.send_audio(&[0u8; 800]).await;
         }
-        let result = dg.end_session(Duration::from_millis(3000)).await;
+        let result = dg.end_session(patience(3000)).await;
         assert_eq!(result.transcript, "Can you push the fix to GitHub tonight?");
         assert!(result.finalize_latency >= Duration::from_millis(480));
     }
@@ -582,14 +455,11 @@ mod tests {
 
     #[test]
     fn url_uses_keyterm_never_keywords() {
-        let dg = Deepgram::new(
-            "k",
-            Config {
-                keyterms: vec!["Kubernetes".into(), "PostgreSQL".into()],
-                ..Config::default()
-            },
-        );
-        let url = dg.build_url().unwrap();
+        let url = build_url(&Config {
+            keyterms: vec!["Kubernetes".into(), "PostgreSQL".into()],
+            ..Config::default()
+        })
+        .unwrap();
         assert_eq!(url.host_str(), Some("api.deepgram.com"));
         let pairs: Vec<(String, String)> = url.query_pairs().into_owned().collect();
         let terms: Vec<&str> = pairs

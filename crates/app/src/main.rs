@@ -19,17 +19,19 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use clap::Parser;
-use f9_talk_input::{typer_preflight, HotkeyEvent, Typer};
+use f9_talk_input::{typer_preflight, Typer};
 
 mod config;
 mod install;
 mod ipc;
 mod keycheck;
 mod keys;
+mod notify;
+mod session;
 mod settings_ui;
 mod simulate;
 use config::{Backend, Settings};
-use f9_talk_stt::{BackendEvent, Stt};
+use f9_talk_stt::{failover::Failover, Stt};
 use f9_talk_ui::{IndicatorApp, IndicatorState};
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
@@ -39,9 +41,9 @@ use tracing_subscriber::util::SubscriberInitExt;
 /// The hotkey is fixed: hold F9 to dictate.
 const HOTKEY: &str = "f9";
 
-/// After the indicator hides on release, give the compositor this long to
-/// hand keyboard focus back to the user's app before anything is typed.
-const FOCUS_SETTLE: Duration = Duration::from_millis(100);
+/// A service standing in for the chosen one closes its connection this
+/// long after the last press, whatever the chosen one does.
+const STAND_IN_WARM_SECS: u64 = 60;
 
 #[derive(Parser, Debug, Clone)]
 #[command(
@@ -323,14 +325,22 @@ pub(crate) fn tidy_transcript(text: &str) -> String {
     out.trim().to_string()
 }
 
-/// Build the backend `settings` asks for. When its key is missing but the
-/// other backend's key is there, use the other one (and say so) rather
-/// than not dictating at all.
-pub(crate) fn build_backend(
+/// Service addresses other than the real ones (tests, `simulate`).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Endpoints {
+    pub assemblyai: Option<String>,
+    pub deepgram: Option<String>,
+}
+
+/// Build the service `settings` asks for, with the other one behind it
+/// when there is a key for it. When only the other one's key is there,
+/// use that one (and say so) rather than not dictating at all.
+pub(crate) fn build_speech(
     settings: &Settings,
     secrets: &HashMap<String, String>,
     keyterms: Vec<String>,
-) -> anyhow::Result<(Arc<dyn Stt>, Backend)> {
+    endpoints: &Endpoints,
+) -> anyhow::Result<(Failover, Backend)> {
     let mut choice = settings.backend;
     if !secrets.contains_key(choice.key_var()) {
         let other = choice.other();
@@ -350,77 +360,80 @@ pub(crate) fn build_backend(
             );
         }
     }
-    let key = secrets[choice.key_var()].clone();
-    let backend: Arc<dyn Stt> = match choice {
-        Backend::AssemblyAi => Arc::new(f9_talk_stt::assemblyai::AssemblyAi::new(
-            key,
-            f9_talk_stt::assemblyai::Config {
-                keyterms,
-                language: settings.language.clone(),
-                warm_secs: settings.assemblyai_warm_seconds,
-                ..Default::default()
-            },
-        )),
-        Backend::Deepgram => Arc::new(f9_talk_stt::deepgram::Deepgram::new(
-            key,
-            f9_talk_stt::deepgram::Config {
-                keyterms,
-                language: settings.language.clone(),
-                ..Default::default()
-            },
-        )),
+    let build = |b: Backend, stand_in: bool| -> anyhow::Result<Option<Arc<dyn Stt>>> {
+        let Some(key) = secrets.get(b.key_var()) else {
+            return Ok(None);
+        };
+        Ok(Some(match b {
+            Backend::AssemblyAi => {
+                let mut cfg = f9_talk_stt::assemblyai::Config {
+                    keyterms: keyterms.clone(),
+                    language: settings.language.clone(),
+                    warm_secs: settings.assemblyai_warm_seconds,
+                    ..Default::default()
+                };
+                if stand_in && cfg.warm_secs == 0 {
+                    cfg.warm_secs = STAND_IN_WARM_SECS;
+                }
+                if let Some(url) = &endpoints.assemblyai {
+                    cfg.endpoint = url.clone();
+                }
+                Arc::new(f9_talk_stt::assemblyai::AssemblyAi::new(key, cfg)?)
+            }
+            Backend::Deepgram => {
+                let mut cfg = f9_talk_stt::deepgram::Config {
+                    keyterms: keyterms.clone(),
+                    language: settings.language.clone(),
+                    warm_secs: if stand_in { STAND_IN_WARM_SECS } else { 0 },
+                    ..Default::default()
+                };
+                if let Some(url) = &endpoints.deepgram {
+                    cfg.endpoint = url.clone();
+                }
+                Arc::new(f9_talk_stt::deepgram::Deepgram::new(key, cfg)?)
+            }
+        }))
     };
-    Ok((backend, choice))
+    let chosen = build(choice, false)?.expect("its key was just looked up");
+    let other = build(choice.other(), true)?;
+    let speech = Failover::new(chosen, other, settings.finalize_timeout());
+    Ok((speech, choice))
 }
 
-/// The live backend and the settings it was built from.
-struct Active {
-    backend: Arc<dyn Stt>,
-    settings: Settings,
-}
-
-/// Read settings and keys and start the chosen backend. `None` when no
-/// key is set yet (the caller opens Settings).
-async fn start_backend(events: &mpsc::Sender<BackendEvent>) -> Option<Active> {
+/// Read settings and keys and build the speech services from them. `None`
+/// when no key is set yet (the caller opens Settings).
+fn load_speech() -> Option<Failover> {
     let dir = config::config_dir();
     let settings = config::load_settings(dir.as_deref());
     let keyterms = config::load_keyterms(dir.as_deref());
     let secrets = load_secrets();
-    let (backend, choice) = match build_backend(&settings, &secrets, keyterms.clone()) {
-        Ok(b) => b,
+    let terms = keyterms.len();
+    match build_speech(&settings, &secrets, keyterms, &Endpoints::default()) {
+        Ok((speech, choice)) => {
+            info!(
+                "{} backend ready (language {}, {terms} key terms, finalize safety net {:?}, {})",
+                choice.label(),
+                settings.language,
+                settings.finalize_timeout(),
+                if secrets.contains_key(choice.other().key_var()) {
+                    format!("{} stands by", choice.other().name())
+                } else {
+                    "no second service".into()
+                }
+            );
+            Some(speech)
+        }
         Err(e) => {
             warn!("{e}");
-            return None;
+            None
         }
-    };
-    if let Err(e) = backend.start(events.clone()).await {
-        warn!("could not start the {} backend: {e}", choice.label());
-        return None;
     }
-    info!(
-        "{} backend ready (language {}, {} key terms, finalize safety net {:?})",
-        choice.label(),
-        settings.language,
-        keyterms.len(),
-        settings.finalize_timeout()
-    );
-    Some(Active { backend, settings })
-}
-
-/// Settings were saved: stop the old backend, start one from the new
-/// settings and keys.
-async fn reload(active: &mut Option<Active>, events: &mpsc::Sender<BackendEvent>) {
-    info!("settings changed; reloading the speech-to-text backend");
-    if let Some(old) = active.take() {
-        old.backend.stop().await;
-    }
-    *active = start_backend(events).await;
 }
 
 async fn run_session_loop(
-    mut frame_rx: mpsc::Receiver<f9_talk_audio::Frame>,
+    frame_rx: mpsc::Receiver<f9_talk_audio::Frame>,
     indicator: Arc<IndicatorState>,
-    mut control_rx: mpsc::Receiver<ipc::Control>,
+    control_rx: mpsc::Receiver<ipc::Control>,
 ) -> anyhow::Result<()> {
     if let Some(dir) = config::config_dir() {
         match config::seed_user_files(&dir) {
@@ -435,15 +448,8 @@ async fn run_session_loop(
             ),
         }
     }
-    let (event_tx, mut event_rx) = mpsc::channel::<BackendEvent>(64);
-    let mut gate = settings_ui::OpenGate::new();
-    let mut active = start_backend(&event_tx).await;
-    if active.is_none() && gate.allow() {
-        info!("no API key yet; opening Settings");
-        open_settings_window(true);
-    }
 
-    let mut hotkey_rx = match f9_talk_input::spawn_hotkey(HOTKEY) {
+    let hotkey_rx = match f9_talk_input::spawn_hotkey(HOTKEY) {
         Ok(rx) => rx,
         Err(e) => {
             eprintln!(
@@ -460,137 +466,14 @@ async fn run_session_loop(
     let mut typer = Typer::new()?;
     spawn_wakeup_watcher();
 
-    let mut session: Option<SessionInProgress> = None;
-    let mut reload_pending = false;
-
-    loop {
-        tokio::select! {
-            evt = hotkey_rx.recv() => {
-                match evt {
-                    Some(HotkeyEvent::Pressed) => {
-                        let Some(act) = active.as_ref() else {
-                            if gate.allow() {
-                                info!("F9 pressed but no API key is set; opening Settings");
-                                open_settings_window(true);
-                            }
-                            continue;
-                        };
-                        let press_at = Instant::now();
-                        act.backend.begin_session().await;
-                        indicator.set_recording(true);
-                        indicator.set_status_text(None);
-                        info!("🎙  recording…");
-                        session = Some(SessionInProgress {
-                            press_at,
-                            first_byte_sent: None,
-                            frames_sent: 0,
-                        });
-                    }
-                    Some(HotkeyEvent::Released) => {
-                        let Some(mut sess) = session.take() else { continue; };
-                        let Some(act) = active.as_ref() else { continue; };
-                        let backend = &act.backend;
-                        let release_at = Instant::now();
-                        // Frames captured before the key-up can still be
-                        // queued in the mic channel (select! may pick the
-                        // hotkey branch first): forward them, or the tail
-                        // of the last word is cut.
-                        while let Ok(f) = frame_rx.try_recv() {
-                            sess.frames_sent += 1;
-                            backend.send_audio(&f.bytes).await;
-                        }
-                        // Hide the indicator first so the compositor returns
-                        // keyboard focus to the user's app before the typer's
-                        // keys (or paste) land. The finalize request goes out
-                        // at once; the focus hand-back overlaps the wait.
-                        indicator.set_recording(false);
-                        indicator.set_status_text(None);
-                        let result = backend.end_session(act.settings.finalize_timeout()).await;
-                        let final_at = Instant::now();
-                        let settled = release_at.elapsed();
-                        if settled < FOCUS_SETTLE {
-                            tokio::time::sleep(FOCUS_SETTLE - settled).await;
-                        }
-                        info!(
-                            target: "f9_talk::press",
-                            "backend={} press_to_release={:.0?} frames={} first_byte_sent={:?} release_to_final={:.0?} transcript={:?}",
-                            backend.name(),
-                            release_at.duration_since(sess.press_at),
-                            sess.frames_sent,
-                            sess.first_byte_sent.map(|t| t.duration_since(sess.press_at)),
-                            final_at.duration_since(release_at),
-                            result.transcript,
-                        );
-                        let text = tidy_transcript(&result.transcript);
-                        if text.is_empty() {
-                            info!("(no speech detected)");
-                        } else if let Err(e) = typer.type_text(&text) {
-                            warn!("typer failed: {e}");
-                        }
-                        if std::mem::take(&mut reload_pending) {
-                            reload(&mut active, &event_tx).await;
-                        }
-                    }
-                    None => {
-                        warn!("hotkey channel closed; exiting");
-                        if let Some(act) = active.take() {
-                            act.backend.stop().await;
-                        }
-                        return Ok(());
-                    }
-                }
-            }
-            frame = frame_rx.recv() => {
-                let Some(f) = frame else {
-                    warn!("mic channel closed; exiting");
-                    if let Some(act) = active.take() {
-                        act.backend.stop().await;
-                    }
-                    return Ok(());
-                };
-                if let (Some(sess), Some(act)) = (session.as_mut(), active.as_ref()) {
-                    if sess.first_byte_sent.is_none() {
-                        sess.first_byte_sent = Some(Instant::now());
-                    }
-                    sess.frames_sent += 1;
-                    act.backend.send_audio(&f.bytes).await;
-                }
-            }
-            ctl = control_rx.recv() => {
-                if ctl == Some(ipc::Control::Reload) {
-                    if session.is_some() {
-                        // Never swap backends under a held F9: the press
-                        // finishes on the old one, then this reload runs.
-                        info!("settings changed during a dictation; reloading after it");
-                        reload_pending = true;
-                    } else {
-                        reload(&mut active, &event_tx).await;
-                    }
-                }
-            }
-            evt = event_rx.recv() => {
-                match evt {
-                    Some(BackendEvent::SocketLost(msg)) => warn!("STT socket lost: {msg}"),
-                    Some(BackendEvent::SocketBack) => info!("STT socket reconnected"),
-                    Some(BackendEvent::Error(e)) => warn!("STT error: {e}"),
-                    None => {}
-                }
-            }
-            _ = tokio::signal::ctrl_c() => {
-                info!("Ctrl-C received; shutting down");
-                if let Some(act) = active.take() {
-                    act.backend.stop().await;
-                }
-                return Ok(());
-            }
-        }
-    }
-}
-
-struct SessionInProgress {
-    press_at: Instant,
-    first_byte_sent: Option<Instant>,
-    frames_sent: u32,
+    let hooks = session::Hooks {
+        type_text: Box::new(move |text| typer.type_text(text)),
+        notify: Box::new(notify::show),
+        build: Box::new(load_speech),
+        open_settings: Box::new(open_settings_window),
+    };
+    session::run(hotkey_rx, frame_rx, control_rx, indicator, hooks).await;
+    Ok(())
 }
 
 fn spawn_wakeup_watcher() {

@@ -1,16 +1,16 @@
 //! `f9-talk simulate <clip.wav>`: one dictation without a microphone or
 //! keyboard. The clip is streamed through the configured backend in 25 ms
 //! frames at real-time pace (exactly what the mic loop sends while F9 is
-//! held), then released through the same `end_session` path, and the
-//! text that would have been typed (after `tidy_transcript`) is printed
-//! as one JSON line:
+//! held), then released the way the loop does it, and the text that would
+//! have been typed (after `tidy_transcript`) is printed as one JSON line,
+//! with the notification that would have been shown:
 //!
 //! ```text
-//! {"backend":"assemblyai","text":"...","press_ms":12340,"release_to_text_ms":231}
+//! {"backend":"assemblyai","notice":null,"press_ms":12340,"release_to_text_ms":231,"text":"..."}
 //! ```
 //!
 //! Used by the end-to-end test and handy for checking a recorded clip.
-//! Nothing is typed and no settings files are written.
+//! Nothing is typed or shown and no settings files are written.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -34,6 +34,12 @@ pub struct SimulateArgs {
     /// session is already open (0 = press at once, while it connects).
     #[arg(long, default_value_t = 0)]
     pub warm_ms: u64,
+    /// Use this address for AssemblyAI (a fake server, to try an outage).
+    #[arg(long)]
+    pub assemblyai_url: Option<String>,
+    /// The same for Deepgram.
+    #[arg(long)]
+    pub deepgram_url: Option<String>,
 }
 
 pub fn run(args: &SimulateArgs) -> Result<()> {
@@ -49,14 +55,18 @@ pub fn run(args: &SimulateArgs) -> Result<()> {
     }
     let keyterms = config::load_keyterms(dir.as_deref());
     let secrets = crate::load_secrets();
-    let (backend, _) = crate::build_backend(&settings, &secrets, keyterms)?;
+    let endpoints = crate::Endpoints {
+        assemblyai: args.assemblyai_url.clone(),
+        deepgram: args.deepgram_url.clone(),
+    };
+    let (mut speech, _) = crate::build_speech(&settings, &secrets, keyterms, &endpoints)?;
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
     runtime.block_on(async move {
         let (event_tx, mut event_rx) = mpsc::channel::<BackendEvent>(64);
-        backend
+        speech
             .start(event_tx)
             .await
             .map_err(|e| anyhow::anyhow!("backend start: {e}"))?;
@@ -69,27 +79,36 @@ pub fn run(args: &SimulateArgs) -> Result<()> {
 
         // Hold F9 for the clip's length: one 25 ms frame per tick.
         let press_at = Instant::now();
-        backend.begin_session().await;
+        speech.press().await;
         let mut tick = tokio::time::interval(Duration::from_millis(25));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Burst);
         for frame in pcm.chunks(FRAME_BYTES) {
             tick.tick().await;
-            backend.send_audio(frame).await;
+            speech.audio(frame).await;
         }
         tick.tick().await;
 
         let release_at = Instant::now();
-        let result = backend.end_session(settings.finalize_timeout()).await;
+        let mut outcome = speech.release(release_at).await;
+        if speech.undecided() {
+            // Its service may yet turn out to have failed.
+            speech.wait_late().await;
+            outcome = speech.late().await.unwrap_or(outcome);
+        }
         let release_to_text = release_at.elapsed();
-        backend.stop().await;
-        // Let the backend close its session cleanly (billing stops).
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        // Close the session cleanly (billing stops).
+        speech.stop().await;
 
+        let notice = outcome.notice.as_ref().map(|n| {
+            let (title, body) = crate::notify::message(n);
+            format!("{title} {body}")
+        });
         println!(
             "{}",
             serde_json::json!({
-                "backend": backend.name(),
-                "text": crate::tidy_transcript(&result.transcript),
+                "backend": outcome.service,
+                "text": crate::tidy_transcript(&outcome.text),
+                "notice": notice,
                 "press_ms": release_at.duration_since(press_at).as_millis() as u64,
                 "release_to_text_ms": release_to_text.as_millis() as u64,
             })

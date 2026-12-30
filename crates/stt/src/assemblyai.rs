@@ -27,7 +27,7 @@
 //!   server accepts audio before its `Begin` message), so the first word
 //!   is never lost. Measured: socket open ~0.3 s, `Begin` ~0.9 s.
 //! - If the socket drops mid-press, the press's audio is replayed into a
-//!   fresh session, so the dictation still completes.
+//!   fresh session, so the dictation still completes (see `connection`).
 //! - `warm_secs = 0` keeps one session open for as long as the app runs
 //!   (reconnecting when the server's 3-hour session limit ends it).
 //!
@@ -42,21 +42,17 @@
 //! partial hypothesis. See [`decide`] for the exact rule.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use futures_util::{SinkExt, StreamExt};
 use parking_lot::Mutex;
 use serde::Deserialize;
-use tokio::sync::{mpsc, Notify};
-use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-use tokio_tungstenite::tungstenite::{http::HeaderValue, Message};
-use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
+use tokio::sync::{mpsc, watch, Notify};
 use tracing::{debug, info, trace, warn};
 use url::Url;
 
-use crate::{BackendEvent, SessionResult, Stt, SttError, STT_SAMPLE_RATE};
+use crate::connection::{Heard, Link, Protocol};
+use crate::{BackendEvent, Fault, Health, Patience, SessionResult, Stt, SttError, STT_SAMPLE_RATE};
 
 pub const DEFAULT_ENDPOINT: &str = "wss://streaming.assemblyai.com/v3/ws";
 pub const DEFAULT_SPEECH_MODEL: &str = "universal-3-6-pro";
@@ -77,12 +73,8 @@ const QUIET_AFTER_FORCE: Duration = Duration::from_millis(700);
 /// After `ForceEndpoint`, how long a `SpeechStarted` with no words at all
 /// may hold the press open.
 const SPEECH_ONLY_GRACE: Duration = Duration::from_millis(2000);
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
 /// Only sent in always-open mode, where the socket idles for hours.
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
-const RECONNECT_INITIAL: Duration = Duration::from_millis(500);
-const RECONNECT_CAP: Duration = Duration::from_secs(30);
-const COMMAND_CAPACITY: usize = 1024;
 
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -168,6 +160,8 @@ pub fn build_url(cfg: &Config) -> Result<Url, SttError> {
 /// connection task (writer) and `end_session` (reader).
 #[derive(Debug, Default)]
 struct PressState {
+    /// When the current session began.
+    begun_at: Option<Instant>,
     /// Formatted final text per turn of this press.
     finals: BTreeMap<u32, String>,
     /// Latest partial hypothesis of a turn that has no final yet.
@@ -191,6 +185,7 @@ impl PressState {
         let min_turn = self.max_turn_seen.map_or(0, |t| t + 1);
         let max_turn_seen = self.max_turn_seen;
         *self = PressState {
+            begun_at: self.begun_at,
             min_turn,
             max_turn_seen,
             ..PressState::default()
@@ -207,11 +202,16 @@ impl PressState {
     /// re-check [`decide`].
     fn apply(&mut self, msg: &ServerMsg, now: Instant) -> bool {
         match msg {
+            ServerMsg::Begin { .. } => {
+                self.begun_at = Some(now);
+                true
+            }
             ServerMsg::SpeechStarted => {
                 self.speech_open = true;
                 true
             }
             ServerMsg::Turn(turn) => {
+                self.begun_at.get_or_insert(now);
                 self.max_turn_seen =
                     Some(self.max_turn_seen.map_or(turn.order, |m| m.max(turn.order)));
                 if turn.order < self.min_turn {
@@ -277,8 +277,8 @@ enum Decision {
 }
 
 /// The release rule, pure so it can be tested without a network:
-/// - Until `ForceEndpoint` has gone out (the socket may still be
-///   connecting) keep waiting.
+/// - Until the session has begun and `ForceEndpoint` has gone out (the
+///   socket may still be connecting) keep waiting, up to `silent`.
 /// - While a turn is open (speech heard, or a partial without a final)
 ///   wait for its final, up to the hard deadline.
 /// - With no turn open, finish as soon as the reply to `ForceEndpoint`
@@ -286,8 +286,20 @@ enum Decision {
 ///   `QUIET_AFTER_FORCE` after sending it.
 /// - Speech heard but no word back at all: finish `SPEECH_ONLY_GRACE`
 ///   after `ForceEndpoint` (there is no text to lose).
-fn decide(st: &PressState, now: Instant, deadline: Instant) -> Decision {
-    if let Some(fe) = st.force_sent_at {
+///
+/// A session that begins after `ForceEndpoint` went out answers it from
+/// then on, so both waits count from the later of the two.
+fn decide(st: &PressState, now: Instant, silent: Instant, deadline: Instant) -> Decision {
+    let answering_since = st.force_sent_at.zip(st.begun_at).map(|(f, b)| f.max(b));
+    if answering_since.is_none() && !st.turn_open() {
+        let deadline = deadline.min(silent);
+        return if now >= deadline {
+            Decision::TimedOut
+        } else {
+            Decision::WaitUntil(deadline)
+        };
+    }
+    if let Some(fe) = answering_since {
         if !st.turn_open() {
             let quiet_end = fe + QUIET_AFTER_FORCE;
             if st.final_after_force || now >= quiet_end || now >= deadline {
@@ -380,418 +392,51 @@ fn parse_message(text: &str) -> ServerMsg {
 
 // ── Backend ────────────────────────────────────────────────────────
 
-struct Shared {
+/// The AssemblyAI side of the shared [`crate::connection`].
+struct Wire {
+    api_key: String,
+    model: String,
     press: Mutex<PressState>,
     changed: Notify,
 }
 
-enum Cmd {
-    /// F9 pressed: start a new press (connects if needed).
-    Begin,
-    Audio(Vec<u8>),
-    /// F9 released: flush audio and send `ForceEndpoint`.
-    Finalize,
-    /// `end_session` returned: the press is over.
-    End,
-    Stop,
-}
-
-pub struct AssemblyAi {
-    api_key: String,
-    cfg: Config,
-    shared: Arc<Shared>,
-    cmd_tx: Mutex<Option<mpsc::Sender<Cmd>>>,
-    recording: Mutex<bool>,
-}
-
-impl AssemblyAi {
-    pub fn new(api_key: impl Into<String>, cfg: Config) -> Self {
-        Self {
-            api_key: api_key.into(),
-            cfg,
-            shared: Arc::new(Shared {
-                press: Mutex::new(PressState::default()),
-                changed: Notify::new(),
-            }),
-            cmd_tx: Mutex::new(None),
-            recording: Mutex::new(false),
-        }
-    }
-
-    fn send(&self, cmd: Cmd) {
-        if let Some(tx) = self.cmd_tx.lock().clone() {
-            // Try-send so a stalled socket never blocks the audio path.
-            if tx.try_send(cmd).is_err() {
-                warn!("assemblyai: command queue full; dropped a command");
-            }
-        }
-    }
-}
-
-#[async_trait]
-impl Stt for AssemblyAi {
+impl Protocol for Wire {
     fn name(&self) -> &'static str {
         "assemblyai"
     }
 
-    async fn start(&self, events: mpsc::Sender<BackendEvent>) -> Result<(), SttError> {
-        if self.api_key.is_empty() {
-            return Err(SttError::MissingKey("ASSEMBLYAI_API_KEY"));
-        }
-        let url = build_url(&self.cfg)?;
-        let (cmd_tx, cmd_rx) = mpsc::channel::<Cmd>(COMMAND_CAPACITY);
-        *self.cmd_tx.lock() = Some(cmd_tx);
-        let conn = Connection {
-            api_key: self.api_key.clone(),
-            url,
-            model: self.cfg.speech_model.clone(),
-            warm: self.cfg.warm(),
-            shared: self.shared.clone(),
-            events,
-            press: PressAudio::default(),
-        };
-        tokio::spawn(conn.run(cmd_rx));
-        Ok(())
+    fn auth(&self) -> String {
+        self.api_key.clone()
     }
 
-    async fn begin_session(&self) {
-        self.shared.press.lock().begin();
-        *self.recording.lock() = true;
-        self.send(Cmd::Begin);
+    fn chunk_bytes(&self) -> usize {
+        CHUNK_BYTES
     }
 
-    async fn send_audio(&self, pcm: &[u8]) {
-        if !*self.recording.lock() {
-            return;
-        }
-        self.send(Cmd::Audio(pcm.to_vec()));
+    fn keepalive(&self) -> Duration {
+        KEEPALIVE_INTERVAL
     }
 
-    async fn end_session(&self, timeout: Duration) -> SessionResult {
-        let started = Instant::now();
-        let deadline = started + timeout;
-        *self.recording.lock() = false;
-        self.send(Cmd::Finalize);
-
-        let transcript = loop {
-            // Register interest before reading the state so a message
-            // that lands in between still wakes us.
-            let changed = self.shared.changed.notified();
-            let decision = decide(&self.shared.press.lock(), Instant::now(), deadline);
-            match decision {
-                Decision::Done => break self.shared.press.lock().final_text(),
-                Decision::TimedOut => {
-                    let st = self.shared.press.lock();
-                    let best = st.best_text();
-                    warn!(
-                        "assemblyai: final text did not arrive within {timeout:?} \
-                         (ForceEndpoint sent: {}); typing the best text so far: {best:?}",
-                        st.force_sent_at.is_some()
-                    );
-                    break best;
-                }
-                Decision::WaitUntil(at) => {
-                    let _ = tokio::time::timeout_at(at.into(), changed).await;
-                }
-            }
-        };
-        self.send(Cmd::End);
-        SessionResult {
-            transcript,
-            finalize_latency: started.elapsed(),
-        }
+    fn finalize(&self) -> &'static str {
+        r#"{"type":"ForceEndpoint"}"#
     }
 
-    async fn stop(&self) {
-        *self.recording.lock() = false;
-        self.send(Cmd::Stop);
-    }
-}
-
-// ── Connection task ────────────────────────────────────────────────
-
-/// The current press's audio, kept whole so it can be (re)sent to a
-/// socket that opens after the press started or replaces one that died.
-#[derive(Debug, Default)]
-struct PressAudio {
-    active: bool,
-    finalize_requested: bool,
-    bytes: Vec<u8>,
-    /// Bytes of `bytes` already sent on the current socket.
-    sent: usize,
-}
-
-impl PressAudio {
-    /// Whole 50 ms chunks not yet sent; with `flush`, also the tail,
-    /// padded with silence to 50 ms.
-    fn take_chunks(&mut self, flush: bool) -> Vec<Vec<u8>> {
-        let mut out = Vec::new();
-        while self.bytes.len() - self.sent >= CHUNK_BYTES {
-            out.push(self.bytes[self.sent..self.sent + CHUNK_BYTES].to_vec());
-            self.sent += CHUNK_BYTES;
-        }
-        if flush && self.sent < self.bytes.len() {
-            let mut tail = self.bytes[self.sent..].to_vec();
-            tail.resize(CHUNK_BYTES, 0);
-            self.sent = self.bytes.len();
-            out.push(tail);
-        }
-        out
-    }
-}
-
-type Ws = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
-
-#[derive(Debug)]
-enum ConnectionEnd {
-    Stop,
-    /// Closed on purpose after `warm` of idle time.
-    Idle,
-    Closed(String),
-    Error(String),
-}
-
-struct Connection {
-    api_key: String,
-    url: Url,
-    model: String,
-    warm: Option<Duration>,
-    shared: Arc<Shared>,
-    events: mpsc::Sender<BackendEvent>,
-    press: PressAudio,
-}
-
-impl Connection {
-    async fn run(mut self, mut cmd_rx: mpsc::Receiver<Cmd>) {
-        // Open a session at start-up so the first press is warm.
-        let mut want_socket = true;
-        let mut backoff = RECONNECT_INITIAL;
-        let mut lost = false;
-        loop {
-            if !want_socket {
-                // No socket: sleep until a press needs one.
-                match cmd_rx.recv().await {
-                    None | Some(Cmd::Stop) => return,
-                    Some(cmd) => {
-                        want_socket = matches!(cmd, Cmd::Begin | Cmd::Audio(_) | Cmd::Finalize);
-                        self.apply_offline(cmd);
-                        continue;
-                    }
-                }
-            }
-
-            let ws = match self.connect().await {
-                Ok(ws) => ws,
-                Err(e) => {
-                    warn!("assemblyai: connect failed: {e}");
-                    let _ = self
-                        .events
-                        .try_send(BackendEvent::Error(format!("assemblyai connect: {e}")));
-                    if !self.press.active && self.warm.is_some() {
-                        // Nobody is waiting; connect again on the next press.
-                        want_socket = false;
-                        continue;
-                    }
-                    // A press is waiting (its audio is kept), or the
-                    // socket is meant to be always open: retry. Keep
-                    // tracking commands meanwhile, so a press that ends
-                    // (or a stop) is noticed before the next attempt.
-                    let retry_at = tokio::time::Instant::now() + backoff;
-                    backoff = (backoff * 2).min(RECONNECT_CAP);
-                    loop {
-                        match tokio::time::timeout_at(retry_at, cmd_rx.recv()).await {
-                            Err(_) => break,
-                            Ok(None) | Ok(Some(Cmd::Stop)) => return,
-                            Ok(Some(cmd)) => self.apply_offline(cmd),
-                        }
-                    }
-                    want_socket = self.press.active || self.warm.is_none();
-                    continue;
-                }
-            };
-            backoff = RECONNECT_INITIAL;
-            if lost {
-                let _ = self.events.try_send(BackendEvent::SocketBack);
-                lost = false;
-            }
-
-            let end = self.pump(ws, &mut cmd_rx).await;
-            match end {
-                ConnectionEnd::Stop => return,
-                ConnectionEnd::Idle => {
-                    info!(
-                        "assemblyai: closed the idle session (billing stops until the next press)"
-                    );
-                    want_socket = false;
-                }
-                ConnectionEnd::Closed(why) | ConnectionEnd::Error(why) => {
-                    warn!("assemblyai: session ended: {why}");
-                    // Reconnect now if a press is in flight (its audio is
-                    // replayed) or the socket is meant to stay open.
-                    want_socket = self.press.active || self.warm.is_none();
-                    if want_socket {
-                        lost = true;
-                        let _ = self.events.try_send(BackendEvent::SocketLost(format!(
-                            "assemblyai session ended ({why}); reconnecting"
-                        )));
-                    }
-                }
-            }
-        }
+    fn goodbye(&self) -> &'static str {
+        r#"{"type":"Terminate"}"#
     }
 
-    /// Track a command that arrived while no socket is open.
-    fn apply_offline(&mut self, cmd: Cmd) {
-        match cmd {
-            Cmd::Begin => {
-                self.press = PressAudio {
-                    active: true,
-                    ..PressAudio::default()
-                };
-            }
-            Cmd::Audio(bytes) => {
-                if self.press.active {
-                    self.press.bytes.extend_from_slice(&bytes);
-                }
-            }
-            Cmd::Finalize => self.press.finalize_requested = true,
-            Cmd::End => self.press = PressAudio::default(),
-            Cmd::Stop => {}
-        }
+    fn on_open(&self) {
+        self.press.lock().reset_for_new_socket();
     }
 
-    async fn connect(&self) -> Result<Ws, String> {
-        let mut req = self
-            .url
-            .as_str()
-            .into_client_request()
-            .map_err(|e| format!("bad request: {e}"))?;
-        let auth =
-            HeaderValue::from_str(&self.api_key).map_err(|e| format!("bad auth header: {e}"))?;
-        req.headers_mut().insert("Authorization", auth);
-        let t0 = Instant::now();
-        match tokio::time::timeout(CONNECT_TIMEOUT, connect_async(req)).await {
-            Ok(Ok((ws, _resp))) => {
-                info!(
-                    "assemblyai: socket open in {:.0?} (model {})",
-                    t0.elapsed(),
-                    self.model
-                );
-                Ok(ws)
-            }
-            Ok(Err(e)) => Err(e.to_string()),
-            Err(_) => Err(format!("timed out after {CONNECT_TIMEOUT:?}")),
-        }
+    fn on_finalize_sent(&self) {
+        self.press.lock().force_sent_at = Some(Instant::now());
+        self.changed.notify_one();
     }
 
-    async fn pump(&mut self, ws: Ws, cmd_rx: &mut mpsc::Receiver<Cmd>) -> ConnectionEnd {
-        let (mut sink, mut source) = ws.split();
-        let opened = Instant::now();
-
-        // A press in flight: its earlier audio went to no socket or to
-        // one that died, so send it all (again) and re-number its turns.
-        self.press.sent = 0;
-        if self.press.active {
-            self.shared.press.lock().reset_for_new_socket();
-            let flush = self.press.finalize_requested;
-            let chunks = self.press.take_chunks(flush);
-            if !chunks.is_empty() {
-                debug!("assemblyai: sending {} buffered chunks", chunks.len());
-            }
-            for c in chunks {
-                if let Err(e) = sink.send(Message::Binary(c.into())).await {
-                    return ConnectionEnd::Error(format!("audio send: {e}"));
-                }
-            }
-            if flush {
-                if let Err(e) = send_force_endpoint(&mut sink, &self.shared).await {
-                    return ConnectionEnd::Error(e);
-                }
-            }
-        } else {
-            self.shared.press.lock().reset_for_new_socket();
-        }
-
-        let mut idle_since = (!self.press.active).then_some(opened);
-        let mut keepalive = tokio::time::interval(KEEPALIVE_INTERVAL);
-        keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let _ = keepalive.tick().await;
-
-        loop {
-            let idle_deadline = match (self.warm, idle_since) {
-                (Some(warm), Some(since)) => Some(since + warm),
-                _ => None,
-            };
-            tokio::select! {
-                biased;
-                cmd = cmd_rx.recv() => match cmd {
-                    Some(Cmd::Begin) => {
-                        self.press = PressAudio { active: true, ..PressAudio::default() };
-                        idle_since = None;
-                    }
-                    Some(Cmd::Audio(bytes)) => {
-                        if !self.press.active {
-                            continue;
-                        }
-                        self.press.bytes.extend_from_slice(&bytes);
-                        for c in self.press.take_chunks(false) {
-                            if let Err(e) = sink.send(Message::Binary(c.into())).await {
-                                return ConnectionEnd::Error(format!("audio send: {e}"));
-                            }
-                        }
-                    }
-                    Some(Cmd::Finalize) => {
-                        self.press.finalize_requested = true;
-                        for c in self.press.take_chunks(true) {
-                            if let Err(e) = sink.send(Message::Binary(c.into())).await {
-                                return ConnectionEnd::Error(format!("audio send: {e}"));
-                            }
-                        }
-                        if let Err(e) = send_force_endpoint(&mut sink, &self.shared).await {
-                            return ConnectionEnd::Error(e);
-                        }
-                    }
-                    Some(Cmd::End) => {
-                        self.press = PressAudio::default();
-                        idle_since = Some(Instant::now());
-                    }
-                    Some(Cmd::Stop) | None => {
-                        terminate(&mut sink, &mut source).await;
-                        return ConnectionEnd::Stop;
-                    }
-                },
-                msg = source.next() => match msg {
-                    Some(Ok(Message::Text(t))) => {
-                        if let Some(end) = self.handle_text(&t) {
-                            return end;
-                        }
-                    }
-                    Some(Ok(Message::Close(frame))) => {
-                        let why = frame
-                            .map(|f| format!("closed by server: {} {}", u16::from(f.code), f.reason))
-                            .unwrap_or_else(|| "closed by server".into());
-                        return ConnectionEnd::Closed(why);
-                    }
-                    Some(Ok(_)) => {}
-                    Some(Err(e)) => return ConnectionEnd::Error(format!("ws read: {e}")),
-                    None => return ConnectionEnd::Closed("socket closed".into()),
-                },
-                _ = keepalive.tick(), if self.warm.is_none() => {
-                    if let Err(e) = sink.send(Message::Text(r#"{"type":"KeepAlive"}"#.into())).await {
-                        return ConnectionEnd::Error(format!("keepalive send: {e}"));
-                    }
-                }
-                _ = sleep_until_opt(idle_deadline) => {
-                    terminate(&mut sink, &mut source).await;
-                    return ConnectionEnd::Idle;
-                }
-            }
-        }
-    }
-
-    /// Returns `Some` when the message ends the session.
-    fn handle_text(&self, text: &str) -> Option<ConnectionEnd> {
+    fn on_text(&self, text: &str) -> Heard {
         let msg = parse_message(text);
+        let mut heard = Heard::Noted;
         match &msg {
             ServerMsg::Begin { id, model } => {
                 info!(
@@ -811,71 +456,146 @@ impl Connection {
                 } else {
                     trace!("aai partial #{}: {:?}", t.order, t.transcript);
                 }
+                if !t.transcript.trim().is_empty() {
+                    heard = Heard::Answer;
+                }
             }
-            ServerMsg::Termination => {
-                return Some(ConnectionEnd::Closed("server sent Termination".into()))
-            }
+            ServerMsg::Termination => return Heard::Over("server sent Termination".into()),
             ServerMsg::Error(e) => {
-                warn!("assemblyai: server error: {e}");
-                let _ = self
-                    .events
-                    .try_send(BackendEvent::Error(format!("assemblyai: {e}")));
+                return match fault_of(e) {
+                    Some(fault) => Heard::Failed(fault, format!("server error: {e}")),
+                    None => Heard::Over(e.clone()),
+                }
             }
             ServerMsg::SpeechStarted | ServerMsg::Other => trace!("aai: {text}"),
         }
-        let wake = self.shared.press.lock().apply(&msg, Instant::now());
+        let wake = self.press.lock().apply(&msg, Instant::now());
         if wake {
-            self.shared.changed.notify_one();
+            self.changed.notify_one();
         }
+        heard
+    }
+
+    fn is_last(&self, text: &str) -> bool {
+        parse_message(text) == ServerMsg::Termination
+    }
+
+    fn on_close(&self, _code: u16, reason: &str) -> Option<Fault> {
+        fault_of(reason)
+    }
+}
+
+/// What an error text of the streaming API means; `None` for a session
+/// that ran out its time, which is no failure. Decided by the text, since
+/// code 1008 covers both a refused key and the limit on new sessions a
+/// minute ("Too many concurrent sessions"):
+/// <https://www.assemblyai.com/docs/streaming/common-session-errors-and-closures>
+fn fault_of(error: &str) -> Option<Fault> {
+    let e = error.to_ascii_lowercase();
+    if e.contains("session expired") || e.contains("due to inactivity") {
         None
+    } else if e.contains("insufficient funds") {
+        Some(Fault::NoCredit)
+    } else if e.contains("too many concurrent sessions") {
+        Some(Fault::NotAnswering)
+    } else if e.contains("unauthorized") || e.contains("invalid api key") {
+        Some(Fault::KeyRefused)
+    } else {
+        Some(Fault::NotAnswering)
     }
 }
 
-async fn send_force_endpoint(
-    sink: &mut futures_util::stream::SplitSink<Ws, Message>,
-    shared: &Shared,
-) -> Result<(), String> {
-    sink.send(Message::Text(r#"{"type":"ForceEndpoint"}"#.into()))
-        .await
-        .map_err(|e| format!("ForceEndpoint send: {e}"))?;
-    shared.press.lock().force_sent_at = Some(Instant::now());
-    shared.changed.notify_one();
-    Ok(())
+pub struct AssemblyAi {
+    link: Link<Wire>,
 }
 
-/// Ask the server to end the session and wait briefly for it to do so,
-/// so billing stops now rather than when the TCP connection times out.
-async fn terminate(
-    sink: &mut futures_util::stream::SplitSink<Ws, Message>,
-    source: &mut futures_util::stream::SplitStream<Ws>,
-) {
-    if sink
-        .send(Message::Text(r#"{"type":"Terminate"}"#.into()))
-        .await
-        .is_err()
-    {
-        return;
+impl AssemblyAi {
+    pub fn new(api_key: impl Into<String>, cfg: Config) -> Result<Self, SttError> {
+        let api_key = api_key.into();
+        if api_key.is_empty() {
+            return Err(SttError::MissingKey("ASSEMBLYAI_API_KEY"));
+        }
+        let wire = Wire {
+            api_key,
+            model: cfg.speech_model.clone(),
+            press: Mutex::new(PressState::default()),
+            changed: Notify::new(),
+        };
+        Ok(Self {
+            link: Link::new(wire, build_url(&cfg)?, cfg.warm()),
+        })
     }
-    let _ = tokio::time::timeout(Duration::from_secs(2), async {
-        while let Some(Ok(msg)) = source.next().await {
-            if let Message::Text(t) = &msg {
-                if parse_message(t) == ServerMsg::Termination {
-                    break;
+}
+
+#[async_trait]
+impl Stt for AssemblyAi {
+    fn name(&self) -> &'static str {
+        self.link.proto.name()
+    }
+
+    async fn start(&self, events: mpsc::Sender<BackendEvent>) -> Result<(), SttError> {
+        self.link.start(events)
+    }
+
+    async fn begin_session(&self) {
+        self.link.proto.press.lock().begin();
+        self.link.begin();
+    }
+
+    async fn send_audio(&self, pcm: &[u8]) {
+        self.link.audio(pcm);
+    }
+
+    async fn end_session(&self, patience: Patience) -> SessionResult {
+        let started = Instant::now();
+        let silent = started + patience.silent;
+        let deadline = started + patience.total;
+        let wire = &self.link.proto;
+        let mut end = self.link.finalize();
+
+        let transcript = loop {
+            // Register interest before reading the state so a message
+            // that lands in between still wakes us.
+            let changed = wire.changed.notified();
+            let decision = decide(&wire.press.lock(), Instant::now(), silent, deadline);
+            match decision {
+                Decision::Done => {
+                    end.answered = true;
+                    break wire.press.lock().final_text();
+                }
+                Decision::TimedOut => {
+                    let st = wire.press.lock();
+                    let best = st.best_text();
+                    warn!(
+                        "assemblyai: final text did not arrive within {:?} \
+                         (ForceEndpoint sent: {}); best text so far: {best:?}",
+                        started.elapsed(),
+                        st.force_sent_at.is_some()
+                    );
+                    break best;
+                }
+                Decision::WaitUntil(at) => {
+                    let _ = tokio::time::timeout_at(at.into(), changed).await;
                 }
             }
-            if matches!(msg, Message::Close(_)) {
-                break;
-            }
+        };
+        SessionResult {
+            transcript,
+            finalize_latency: started.elapsed(),
+            complete: end.answered,
         }
-    })
-    .await;
-    let _ = sink.close().await;
-}
+    }
 
-async fn sleep_until_opt(at: Option<Instant>) {
-    match at {
-        Some(at) => tokio::time::sleep_until(at.into()).await,
-        None => std::future::pending().await,
+    fn text_so_far(&self) -> String {
+        self.link.proto.press.lock().best_text()
+    }
+
+    fn health(&self) -> watch::Receiver<Health> {
+        self.link.health()
+    }
+
+    async fn stop(&self) {
+        self.link.stop().await;
     }
 }
 
@@ -883,10 +603,9 @@ async fn sleep_until_opt(at: Option<Instant>) {
 mod tests {
     use super::*;
     use crate::test_support::{
-        close_after, spawn_mock, text_after, Ctx, MockIn, MockServer, Reply,
+        close_after, fail_after, patience, spawn_mock, text_after, Ctx, MockIn, MockServer, Reply,
+        AAI_BEGIN as BEGIN, AAI_CANCELLED, AAI_TOO_MANY,
     };
-
-    const BEGIN: &str = r#"{"type":"Begin","id":"s-1","expires_at":1,"configuration":{"model":"universal-3-6-pro"}}"#;
 
     fn turn(order: u32, end_of_turn: bool, transcript: &str) -> String {
         format!(
@@ -1005,6 +724,10 @@ mod tests {
 
     // ── Press state and the release rule ───────────────────────────
 
+    fn decide_at(st: &PressState, now: Instant, deadline: Instant) -> Decision {
+        decide(st, now, deadline, deadline)
+    }
+
     fn apply(st: &mut PressState, json: &str, at: Instant) {
         st.apply(&parse_message(json), at);
     }
@@ -1063,17 +786,23 @@ mod tests {
     fn release_waits_while_a_turn_is_open_and_ends_on_its_final() {
         let t0 = Instant::now();
         let deadline = t0 + Duration::from_secs(4);
-        let mut st = PressState::default();
+        let mut st = PressState {
+            begun_at: Some(t0),
+            ..PressState::default()
+        };
         apply(&mut st, &turn(0, false, "Can you push"), t0);
         // ForceEndpoint not sent yet (still connecting): wait.
-        assert_eq!(decide(&st, t0, deadline), Decision::WaitUntil(deadline));
+        assert_eq!(decide_at(&st, t0, deadline), Decision::WaitUntil(deadline));
         st.force_sent_at = Some(t0);
         // A turn is open: wait for its final, however long it takes,
         // up to the deadline. This is the case the old fixed 350 ms wait cut.
         let t500 = t0 + Duration::from_millis(500);
-        assert_eq!(decide(&st, t500, deadline), Decision::WaitUntil(deadline));
+        assert_eq!(
+            decide_at(&st, t500, deadline),
+            Decision::WaitUntil(deadline)
+        );
         apply(&mut st, &turn(0, true, "Can you push the fix?"), t500);
-        assert_eq!(decide(&st, t500, deadline), Decision::Done);
+        assert_eq!(decide_at(&st, t500, deadline), Decision::Done);
         assert_eq!(st.final_text(), "Can you push the fix?");
     }
 
@@ -1083,18 +812,19 @@ mod tests {
         let deadline = t0 + Duration::from_secs(4);
         let mut st = PressState {
             force_sent_at: Some(t0),
+            begun_at: Some(t0),
             ..PressState::default()
         };
         // Nothing heard yet: wait for the quiet window.
         assert_eq!(
-            decide(&st, t0, deadline),
+            decide_at(&st, t0, deadline),
             Decision::WaitUntil(t0 + QUIET_AFTER_FORCE)
         );
         // The server's reply to ForceEndpoint: SpeechStarted + final.
         let t190 = t0 + Duration::from_millis(190);
         apply(&mut st, r#"{"type":"SpeechStarted"}"#, t190);
         apply(&mut st, &turn(0, true, "Yes, ship it."), t190);
-        assert_eq!(decide(&st, t190, deadline), Decision::Done);
+        assert_eq!(decide_at(&st, t190, deadline), Decision::Done);
         assert_eq!(st.final_text(), "Yes, ship it.");
     }
 
@@ -1104,6 +834,7 @@ mod tests {
         let deadline = t0 + Duration::from_secs(4);
         let mut st = PressState {
             force_sent_at: Some(t0),
+            begun_at: Some(t0),
             ..PressState::default()
         };
         // A final already in flight when ForceEndpoint went out.
@@ -1114,14 +845,14 @@ mod tests {
         );
         assert!(!st.final_after_force);
         assert_eq!(
-            decide(&st, t0 + Duration::from_millis(20), deadline),
+            decide_at(&st, t0 + Duration::from_millis(20), deadline),
             Decision::WaitUntil(t0 + QUIET_AFTER_FORCE)
         );
         // The forced reply for trailing speech then lands.
         let t200 = t0 + Duration::from_millis(200);
         apply(&mut st, r#"{"type":"SpeechStarted"}"#, t200);
         apply(&mut st, &turn(1, true, "Then email Priya."), t200);
-        assert_eq!(decide(&st, t200, deadline), Decision::Done);
+        assert_eq!(decide_at(&st, t200, deadline), Decision::Done);
         assert_eq!(st.final_text(), "Open the dashboard. Then email Priya.");
     }
 
@@ -1131,10 +862,11 @@ mod tests {
         let deadline = t0 + Duration::from_secs(4);
         let st = PressState {
             force_sent_at: Some(t0),
+            begun_at: Some(t0),
             ..PressState::default()
         };
         assert_eq!(
-            decide(&st, t0 + QUIET_AFTER_FORCE, deadline),
+            decide_at(&st, t0 + QUIET_AFTER_FORCE, deadline),
             Decision::Done
         );
         assert_eq!(st.final_text(), "");
@@ -1146,15 +878,16 @@ mod tests {
         let deadline = t0 + Duration::from_secs(4);
         let mut st = PressState {
             force_sent_at: Some(t0),
+            begun_at: Some(t0),
             ..PressState::default()
         };
         apply(&mut st, r#"{"type":"SpeechStarted"}"#, t0);
         assert_eq!(
-            decide(&st, t0, deadline),
+            decide_at(&st, t0, deadline),
             Decision::WaitUntil(t0 + SPEECH_ONLY_GRACE)
         );
         assert_eq!(
-            decide(&st, t0 + SPEECH_ONLY_GRACE, deadline),
+            decide_at(&st, t0 + SPEECH_ONLY_GRACE, deadline),
             Decision::Done
         );
     }
@@ -1165,32 +898,13 @@ mod tests {
         let deadline = t0 + Duration::from_secs(4);
         let mut st = PressState {
             force_sent_at: Some(t0),
+            begun_at: Some(t0),
             ..PressState::default()
         };
         apply(&mut st, &turn(0, true, "First sentence."), t0);
         apply(&mut st, &turn(1, false, "and the second"), t0);
-        assert_eq!(decide(&st, deadline, deadline), Decision::TimedOut);
+        assert_eq!(decide_at(&st, deadline, deadline), Decision::TimedOut);
         assert_eq!(st.best_text(), "First sentence. and the second");
-    }
-
-    #[test]
-    fn audio_goes_out_in_50ms_chunks_and_the_tail_is_padded() {
-        let mut press = PressAudio {
-            active: true,
-            ..PressAudio::default()
-        };
-        press.bytes.extend_from_slice(&[1u8; 800]);
-        assert!(press.take_chunks(false).is_empty());
-        press.bytes.extend_from_slice(&[2u8; 800 * 2]);
-        let chunks = press.take_chunks(false);
-        assert_eq!(chunks.len(), 1);
-        assert_eq!(chunks[0].len(), CHUNK_BYTES);
-        let tail = press.take_chunks(true);
-        assert_eq!(tail.len(), 1);
-        assert_eq!(tail[0].len(), CHUNK_BYTES);
-        assert!(tail[0][..800].iter().all(|b| *b == 2));
-        assert!(tail[0][800..].iter().all(|b| *b == 0));
-        assert!(press.take_chunks(true).is_empty());
     }
 
     // ── Against a scripted local server ────────────────────────────
@@ -1223,6 +937,7 @@ mod tests {
                 ..Config::default()
             },
         )
+        .unwrap()
     }
 
     async fn wait_for(cond: impl Fn() -> bool) {
@@ -1238,7 +953,7 @@ mod tests {
         for _ in 0..frames {
             aai.send_audio(&[7u8; 800]).await;
         }
-        aai.end_session(Duration::from_millis(timeout_ms)).await
+        aai.end_session(patience(timeout_ms)).await
     }
 
     #[tokio::test]
@@ -1319,7 +1034,7 @@ mod tests {
             aai.send_audio(&[7u8; 800]).await;
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        let result = aai.end_session(Duration::from_millis(4000)).await;
+        let result = aai.end_session(patience(4000)).await;
         assert_eq!(result.transcript, "Every word of the press.");
         // All 20 frames (10 chunks) went to the second session.
         let replayed = server
@@ -1364,5 +1079,37 @@ mod tests {
                 .any(|t| t == r#"{"type":"Terminate"}"#)
         })
         .await;
+    }
+
+    /// 30 December 2026, replayed: the session begins, takes the audio and
+    /// says nothing; 5 seconds later the service cancels it (3005), and
+    /// from then on refuses every new one (1008). The app opened about 25
+    /// connections in 10 seconds.
+    #[tokio::test]
+    async fn a_failing_service_is_not_hammered() {
+        let server = spawn_mock(
+            |connection| match connection {
+                0 => {
+                    let mut replies = vec![text_after(5, BEGIN)];
+                    replies.extend(fail_after(5000, AAI_CANCELLED, 3005));
+                    replies
+                }
+                _ => fail_after(15, AAI_TOO_MANY, 1008),
+            },
+            |_, _| vec![],
+        )
+        .await;
+        let aai = backend(&server, 60);
+        let (tx, _rx) = mpsc::channel(64);
+        aai.start(tx).await.unwrap();
+        aai.begin_session().await;
+        // F9 stays down through the failure and 4 seconds after it.
+        for _ in 0..360 {
+            aai.send_audio(&[7u8; 800]).await;
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let tries = server.connection_count() - 1;
+        // Waits of about 0.5, 1 and 2 s fit in 4 s.
+        assert!((2..=4).contains(&tries), "{tries} reconnects in 4 s");
     }
 }

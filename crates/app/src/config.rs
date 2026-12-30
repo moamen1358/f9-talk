@@ -43,6 +43,13 @@ impl Backend {
         }
     }
 
+    pub fn name(self) -> &'static str {
+        match self {
+            Backend::AssemblyAi => "AssemblyAI",
+            Backend::Deepgram => "Deepgram",
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Backend::AssemblyAi => "AssemblyAI Universal-3.6 Pro",
@@ -194,6 +201,7 @@ pub fn render_config(s: &Settings) -> String {
 # Speech-to-text service:
 #   "assemblyai"  AssemblyAI Universal-3.6 Pro Realtime (default)
 #   "deepgram"    Deepgram Nova-3
+# When it fails, f9-talk uses the other one for a while, if it has a key.
 # API keys are set in the Settings window (stored in your desktop
 # keyring), or as ASSEMBLYAI_API_KEY / DEEPGRAM_API_KEY in the
 # environment or in secrets.env next to this file.

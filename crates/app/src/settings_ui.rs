@@ -196,7 +196,7 @@ impl SettingsApp {
         if !self.field(chosen).usable() {
             self.status = Status::Error(format!(
                 "Add a {} key first (or choose the other service).",
-                short_name(chosen)
+                chosen.name()
             ));
             return;
         }
@@ -273,7 +273,7 @@ impl SettingsApp {
     fn key_fields(&mut self, ui: &mut egui::Ui) {
         for i in 0..self.keys.len() {
             let backend = self.keys[i].backend;
-            section(ui, &format!("{} API key", short_name(backend)));
+            section(ui, &format!("{} API key", backend.name()));
             let f = &mut self.keys[i];
             ui.horizontal(|ui| {
                 ui.add(
@@ -529,13 +529,6 @@ fn reload_running_app(service: &str) -> Status {
             Ok(()) => Status::Info(format!("Saved. Starting F9 Talk with {service}...")),
             Err(e) => Status::Error(format!("Saved, but F9 Talk did not start: {e}")),
         }
-    }
-}
-
-fn short_name(b: Backend) -> &'static str {
-    match b {
-        Backend::AssemblyAi => "AssemblyAI",
-        Backend::Deepgram => "Deepgram",
     }
 }
 

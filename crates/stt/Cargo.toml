@@ -10,6 +10,10 @@ description = "F9 Talk: STT backend trait + AssemblyAI Universal-3.6 Pro and Dee
 [lib]
 path = "src/lib.rs"
 
+[features]
+# The scripted local server, for the app's own tests.
+test-support = []
+
 [dependencies]
 f9-talk-core = { path = "../core" }
 f9-talk-audio = { path = "../audio" }
@@ -25,3 +29,7 @@ futures-util = "0.3"
 parking_lot = { workspace = true }
 anyhow = { workspace = true }
 dirs = { workspace = true }
+fastrand = "2"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+socket2 = { version = "0.6", features = ["all"] }

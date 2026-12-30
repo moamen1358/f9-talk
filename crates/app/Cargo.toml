@@ -44,6 +44,12 @@ libc = "0.2"
 eframe = { workspace = true, features = ["x11", "wayland"] }
 # API keys in the desktop keyring (Secret Service: GNOME Keyring, KWallet).
 keyring = { version = "3", features = ["sync-secret-service", "crypto-rust"] }
+# Desktop notifications (libdbus is already here through keyring).
+dbus = "0.9"
+
+[dev-dependencies]
+f9-talk-stt = { path = "../stt", features = ["test-support"] }
+parking_lot = { workspace = true }
 
 [package.metadata.deb]
 name = "f9-talk"
