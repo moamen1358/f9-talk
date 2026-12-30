@@ -470,7 +470,10 @@ impl Failover {
         if let Ok(text) = &chosen {
             if !text.is_empty() {
                 info!("{} works again", self.name(CHOSEN));
+                // Wait until it has let go of the connection: its goodbye
+                // must not reach the next one.
                 other.abort();
+                let _ = other.await;
                 self.works(CHOSEN);
                 return self.outcome(&press, text.clone());
             }
@@ -518,7 +521,7 @@ impl Failover {
             },
             total: match (press.trial, press.moved) {
                 // The other service has the text by then.
-                (true, _) => RESCUE_WINDOW,
+                (true, _) => NO_REACTION,
                 (false, true) => TYPE_WITHIN,
                 (false, false) => self.timeout,
             },
@@ -1123,6 +1126,36 @@ mod tests {
         assert!(other.texts().iter().any(|t| t.contains("CloseStream")));
         assert_eq!(chosen.connection_count(), 3);
         assert_eq!(chosen.most_open(), 1);
+    }
+
+    /// The chosen service passes its trial and fails again at once: the
+    /// other one, just let go, takes the next press in full.
+    #[tokio::test]
+    async fn the_end_of_a_trial_leaves_the_next_press_alone() {
+        let chosen = assemblyai().await;
+        // Slow, so it is still at work when the trial is over.
+        let other = spawn_mock(
+            |_| vec![],
+            |ctx: &Ctx, msg: &MockIn| match msg {
+                MockIn::Text(t) if t.contains("Finalize") => {
+                    vec![text_after(
+                        600,
+                        dg_final(&format!("heard {}", ctx.audio_bytes)),
+                    )]
+                }
+                _ => vec![],
+            },
+        )
+        .await;
+        let mut f = started(aai(&chosen), Some(dg(&other))).await;
+        f.rest_until = Some(Instant::now());
+        assert_eq!(dictate(&mut f, 300).await.service, "assemblyai");
+        f.rest_until = Some(Instant::now() + REST);
+        let next = dictate(&mut f, 500).await;
+        assert_eq!(
+            (next.text.as_str(), next.service),
+            ("heard 16000", "deepgram")
+        );
     }
 
     #[tokio::test]
