@@ -119,6 +119,17 @@ fn deliver(hooks: &mut Hooks, outcome: &Outcome) {
     }
 }
 
+/// The same for a press whose service failed only after it had ended.
+fn deliver_late(hooks: &mut Hooks, outcome: &Outcome) {
+    info!(
+        target: "f9_talk::press",
+        "the last press, after its service failed: backend={} transcript={:?}",
+        outcome.service,
+        outcome.text,
+    );
+    deliver(hooks, outcome);
+}
+
 /// Resolves when a press that got no text needs another look.
 async fn late(speech: &Option<Failover>) {
     match speech {
@@ -159,7 +170,7 @@ pub async fn run(
                     // The press before this one may have just turned out
                     // to need the other service: its words go first.
                     if let Some(outcome) = speech.late().await {
-                        deliver(&mut hooks, &outcome);
+                        deliver_late(&mut hooks, &outcome);
                     }
                     speech.press().await;
                     indicator.set_recording(true);
@@ -175,7 +186,11 @@ pub async fn run(
                     if let (Some(p), Some(speech)) = (press.as_mut(), speech.as_mut()) {
                         p.first_byte_sent.get_or_insert_with(Instant::now);
                         p.frames_sent += 1;
-                        speech.audio(&bytes).await;
+                        // The press before this one, if its service has
+                        // failed only now.
+                        if let Some(outcome) = speech.audio(&bytes).await {
+                            deliver_late(&mut hooks, &outcome);
+                        }
                     }
                 }
                 Some(Input::Released(release_at)) => {
@@ -215,13 +230,7 @@ pub async fn run(
             _ = late(&speech) => {
                 let Some(speech) = speech.as_mut() else { continue };
                 if let Some(outcome) = speech.late().await {
-                    info!(
-                        target: "f9_talk::press",
-                        "the last press, after its service failed: backend={} transcript={:?}",
-                        outcome.service,
-                        outcome.text,
-                    );
-                    deliver(&mut hooks, &outcome);
+                    deliver_late(&mut hooks, &outcome);
                 }
             }
             ctl = control_rx.recv() => {

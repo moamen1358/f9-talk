@@ -52,7 +52,9 @@ use tracing::{debug, info, trace, warn};
 use url::Url;
 
 use crate::connection::{Heard, Link, Protocol};
-use crate::{BackendEvent, Fault, Health, Patience, SessionResult, Stt, SttError, STT_SAMPLE_RATE};
+use crate::{
+    BackendEvent, Fault, Health, Patience, PressEnd, SessionResult, Stt, SttError, STT_SAMPLE_RATE,
+};
 
 pub const DEFAULT_ENDPOINT: &str = "wss://streaming.assemblyai.com/v3/ws";
 pub const DEFAULT_SPEECH_MODEL: &str = "universal-3-6-pro";
@@ -293,35 +295,37 @@ fn decide(st: &PressState, now: Instant, silent: Instant, deadline: Instant) -> 
     let answering_since = st.force_sent_at.zip(st.begun_at).map(|(f, b)| f.max(b));
     if answering_since.is_none() && !st.turn_open() {
         let deadline = deadline.min(silent);
-        return if now >= deadline {
-            Decision::TimedOut
-        } else {
-            Decision::WaitUntil(deadline)
-        };
+        return wait_or_stop(now, deadline, deadline);
     }
     if let Some(fe) = answering_since {
         if !st.turn_open() {
             let quiet_end = fe + QUIET_AFTER_FORCE;
-            if st.final_after_force || now >= quiet_end || now >= deadline {
+            if st.final_after_force || now >= quiet_end {
                 return Decision::Done;
             }
-            return Decision::WaitUntil(quiet_end.min(deadline));
+            return wait_or_stop(now, quiet_end, deadline);
         }
         // Speech was detected but no word ever came back, not even a
         // partial: the server answers a real turn within ~0.25 s, so
         // past this grace it was a noise, and nothing is lost by ending.
         let grace_end = fe + SPEECH_ONLY_GRACE;
         if st.partial.is_none() && st.speech_open {
-            if now >= grace_end || now >= deadline {
+            if now >= grace_end {
                 return Decision::Done;
             }
-            return Decision::WaitUntil(grace_end.min(deadline));
+            return wait_or_stop(now, grace_end, deadline);
         }
     }
+    wait_or_stop(now, deadline, deadline)
+}
+
+/// Look again at `at`; past `deadline` the press is not finished, even
+/// when nothing says so.
+fn wait_or_stop(now: Instant, at: Instant, deadline: Instant) -> Decision {
     if now >= deadline {
         Decision::TimedOut
     } else {
-        Decision::WaitUntil(deadline)
+        Decision::WaitUntil(at.min(deadline))
     }
 }
 
@@ -549,9 +553,9 @@ impl Stt for AssemblyAi {
     async fn end_session(&self, patience: Patience) -> SessionResult {
         let started = Instant::now();
         let silent = started + patience.silent;
-        let deadline = started + patience.total;
+        let deadline = patience.until.min(started + patience.total);
         let wire = &self.link.proto;
-        let mut end = self.link.finalize();
+        let mut ending = self.link.finalize();
 
         let transcript = loop {
             // Register interest before reading the state so a message
@@ -560,10 +564,13 @@ impl Stt for AssemblyAi {
             let decision = decide(&wire.press.lock(), Instant::now(), silent, deadline);
             match decision {
                 Decision::Done => {
-                    end.answered = true;
+                    ending.end = PressEnd::Complete;
                     break wire.press.lock().final_text();
                 }
                 Decision::TimedOut => {
+                    if Instant::now() < patience.until {
+                        ending.end = PressEnd::Unanswered;
+                    }
                     let st = wire.press.lock();
                     let best = st.best_text();
                     warn!(
@@ -572,7 +579,7 @@ impl Stt for AssemblyAi {
                         started.elapsed(),
                         st.force_sent_at.is_some()
                     );
-                    break best;
+                    break String::new();
                 }
                 Decision::WaitUntil(at) => {
                     let _ = tokio::time::timeout_at(at.into(), changed).await;
@@ -582,12 +589,8 @@ impl Stt for AssemblyAi {
         SessionResult {
             transcript,
             finalize_latency: started.elapsed(),
-            complete: end.answered,
+            end: ending.end,
         }
-    }
-
-    fn text_so_far(&self) -> String {
-        self.link.proto.press.lock().best_text()
     }
 
     fn health(&self) -> watch::Receiver<Health> {

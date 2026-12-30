@@ -25,6 +25,7 @@ pub fn patience(ms: u64) -> crate::Patience {
     crate::Patience {
         silent: d,
         total: d,
+        until: std::time::Instant::now() + d + Duration::from_secs(1),
     }
 }
 

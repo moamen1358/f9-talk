@@ -46,15 +46,25 @@ pub enum BackendEvent {
     Error(String),
 }
 
-/// What [`Stt::end_session`] returns: the final transcript (may be empty)
-/// plus the latency from end-of-press to receiving all finals.
+/// What [`Stt::end_session`] returns.
 #[derive(Debug, Clone)]
 pub struct SessionResult {
+    /// The final text (may be empty). Always empty unless `end` is
+    /// [`PressEnd::Complete`]: half a text is worse than none.
     pub transcript: String,
     pub finalize_latency: Duration,
-    /// The service finished the press. When false its answer never came,
-    /// and `transcript` is only what had arrived.
-    pub complete: bool,
+    pub end: PressEnd,
+}
+
+/// How the wait for the text of a press ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PressEnd {
+    /// The service has finished the press.
+    Complete,
+    /// It had its time and did not finish: a failure.
+    Unanswered,
+    /// Nobody needs the text any more. Says nothing about the service.
+    GivenUp,
 }
 
 /// How long [`Stt::end_session`] waits before giving up.
@@ -64,6 +74,8 @@ pub struct Patience {
     pub silent: Duration,
     /// For the final text of a press it is working on.
     pub total: Duration,
+    /// After this the text is of no use, whatever the service does.
+    pub until: Instant,
 }
 
 /// Why a service could not turn speech into text.
@@ -97,8 +109,11 @@ pub struct Health {
     pub failures: u64,
     /// What went wrong last; cleared once the service has worked.
     pub fault: Option<Fault>,
-    /// No new connection is tried before this.
+    /// No new connection is tried before this. Set by a failure that cost
+    /// something, cleared once the service has worked.
     pub retry_at: Option<Instant>,
+    /// There is a connection right now.
+    pub open: bool,
 }
 
 #[derive(Debug, Error)]
@@ -134,13 +149,10 @@ pub trait Stt: Send + Sync {
     async fn send_audio(&self, pcm: &[u8]);
 
     /// Ask the server to finalize the press and wait for its final text
-    /// (never a partial hypothesis). `patience` is a safety net for a
-    /// reply that never comes; then the best text so far is returned.
+    /// (never a partial hypothesis, never half of it). `patience` is a
+    /// safety net for a reply that never comes.
     /// Called on F9 release. Dropping the future gives the press up.
     async fn end_session(&self, patience: Patience) -> SessionResult;
-
-    /// The best text of the current press so far.
-    fn text_so_far(&self) -> String;
 
     /// Failures are published here.
     fn health(&self) -> watch::Receiver<Health>;

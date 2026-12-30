@@ -218,7 +218,8 @@ language = "{language}"
 assemblyai_warm_seconds = {warm}
 
 # Longest wait, in milliseconds, for the final text after you release F9.
-# It normally arrives in 0.1 to 0.4 s; this is only a safety net.
+# It normally arrives in 0.1 to 0.4 s; this is only a safety net. Nothing
+# is typed later than 5 s after the release.
 finalize_timeout_ms = {timeout}
 "#,
         backend = s.backend.id(),

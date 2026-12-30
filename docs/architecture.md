@@ -68,8 +68,7 @@ Now `end_session` asks the service to finalize and waits for its reply:
   `ForceEndpoint` lands, or 0.7 s after it when nothing comes (the server
   answers nothing when no speech is pending).
 - `finalize_timeout_ms` (4 s) is only a safety net. If it passes, the
-  finals plus the open turn's latest partial are typed and a warning is
-  logged.
+  press counts as failed. An unfinished text is never typed.
 
 Before finalizing, the session loop forwards any mic frames still queued
 in the channel, so the last 25-50 ms of the press reach the service.
@@ -111,8 +110,12 @@ behind the chosen one:
 
 - A press whose service reports an error, drops the connection, refuses
   the key, or does not react within 2 s of the release goes to the other
-  service with all its audio, while F9 is held or up to 2.5 s after. Later
-  than that nothing is typed and the user is asked to say it again.
+  service with all its audio, while F9 is held or up to 2.5 s after.
+- A text is typed only when it is finished and at most 5 s after its own
+  release (99.9% of 3,009 real ones came within 2 s), also when presses
+  wait behind each other. Otherwise nothing is typed and the user is asked
+  to say it again. Both services take kept audio at about 1.25 times real
+  time, so a long press that moves late ends this way.
 - A press with sound but no text might be such a failure in the making
   (AssemblyAI has cancelled sessions 5 s after they began), so its audio
   is kept for 10 s. An idle session that ends is no failure.
@@ -124,7 +127,8 @@ behind the chosen one:
   to a service. With no second key the press is given up 2 s after the
   release.
 - Each outage is one desktop notification
-  (`org.freedesktop.Notifications`, `crates/app/src/notify.rs`).
+  (`org.freedesktop.Notifications`, `crates/app/src/notify.rs`). While
+  nothing works, it comes again with a press 45 s or more after the last.
 - Nothing of this is stored; Save in Settings starts with the chosen
   service again.
 

@@ -58,6 +58,7 @@ fn send(bus: &Connection, title: &str, body: &str) -> Result<(), dbus::Error> {
 pub fn message(n: &Notice) -> (String, String) {
     let down = n.failed.iter().all(|(_, f)| *f == Fault::NotAnswering);
     let title = match n.failed.as_slice() {
+        [] => "The text came too late.".into(),
         [(a, _), (b, _)] if down => {
             format!(
                 "{} and {} are not answering.",
@@ -73,6 +74,9 @@ pub fn message(n: &Notice) -> (String, String) {
     };
 
     let mut body = Vec::new();
+    if n.failed.is_empty() {
+        return (title, "Nothing was typed. Say it again.".into());
+    }
     if let Some(service) = n.using {
         body.push(format!("F9 Talk now uses {}.", service_name(service)));
     }
@@ -165,6 +169,10 @@ mod tests {
             text(&[("deepgram", NoCredit)], Some("assemblyai"), true, false),
             "Your Deepgram credit is used up. F9 Talk now uses AssemblyAI. \
              To fix it, open Settings."
+        );
+        assert_eq!(
+            text(&[], None, false, true),
+            "The text came too late. Nothing was typed. Say it again."
         );
         let both = [("assemblyai", NotAnswering), ("deepgram", NotAnswering)];
         assert_eq!(

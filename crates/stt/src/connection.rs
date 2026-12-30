@@ -28,7 +28,7 @@ use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
 use tracing::{debug, info, warn};
 use url::Url;
 
-use crate::{BackendEvent, Fault, Health, SttError};
+use crate::{BackendEvent, Fault, Health, PressEnd, SttError};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
 /// Sent audio that the other side's machine has not even acknowledged for
@@ -83,9 +83,9 @@ enum Cmd {
     Audio(Vec<u8>),
     /// F9 released: flush the audio and ask for the final text.
     Finalize,
-    /// The press is over. With `false` its answer never came: the socket is
-    /// dropped, so a late answer cannot end up in the next press.
-    End(bool),
+    /// The press is over. Without its answer the socket is dropped, so a
+    /// late one cannot end up in the next press.
+    End(PressEnd),
     Stop,
 }
 
@@ -171,12 +171,12 @@ impl<P: Protocol> Link<P> {
 
     /// Ask for the final text. The press is over when the returned guard
     /// drops, also when the wait for the text is abandoned.
-    pub fn finalize(&self) -> PressEnd<'_, P> {
+    pub fn finalize(&self) -> Ending<'_, P> {
         *self.recording.lock() = false;
         self.send(Cmd::Finalize);
-        PressEnd {
+        Ending {
             link: self,
-            answered: false,
+            end: PressEnd::GivenUp,
         }
     }
 
@@ -191,14 +191,14 @@ impl<P: Protocol> Link<P> {
 }
 
 /// See [`Link::finalize`].
-pub(crate) struct PressEnd<'a, P: Protocol> {
+pub(crate) struct Ending<'a, P: Protocol> {
     link: &'a Link<P>,
-    pub answered: bool,
+    pub end: PressEnd,
 }
 
-impl<P: Protocol> Drop for PressEnd<'_, P> {
+impl<P: Protocol> Drop for Ending<'_, P> {
     fn drop(&mut self) {
-        self.link.send(Cmd::End(self.answered));
+        self.link.send(Cmd::End(self.end));
     }
 }
 
@@ -293,6 +293,8 @@ enum ConnectionEnd {
     Stop,
     /// Closed on purpose after `warm` of idle time.
     Idle,
+    /// Closed on purpose: the app did not wait for the last press's text.
+    GivenUp,
     /// The session ended without a failure (it expired, for example).
     Over(String),
     Failed(Failure),
@@ -389,6 +391,11 @@ impl<P: Protocol> Connection<P> {
                     want_socket = false;
                     continue;
                 }
+                ConnectionEnd::GivenUp => {
+                    info!("{name}: closed the session, the last press came too late");
+                    want_socket = self.warm.is_none();
+                    continue;
+                }
                 ConnectionEnd::Over(why) => {
                     info!("{name}: session over: {why}");
                     want_socket = self.press.active || self.warm.is_none();
@@ -462,7 +469,9 @@ impl<P: Protocol> Connection<P> {
 
     async fn pump(&mut self, ws: Ws, cmd_rx: &mut mpsc::Receiver<Cmd>) -> ConnectionEnd {
         let (mut sink, mut source) = ws.split();
+        self.health.send_modify(|h| h.open = true);
         let end = self.talk(&mut sink, &mut source, cmd_rx).await;
+        self.health.send_modify(|h| h.open = false);
         // Published before the goodbye, which can take a moment.
         if let ConnectionEnd::Failed(failure) = &end {
             self.failed(failure);
@@ -545,12 +554,16 @@ impl<P: Protocol> Connection<P> {
                             return ConnectionEnd::Failed(f);
                         }
                     }
-                    Some(Cmd::End(was_answered)) => {
+                    Some(Cmd::End(end)) => {
                         self.press = PressAudio::default();
                         idle_since = Some(Instant::now());
-                        if !was_answered {
-                            let why = "no answer to the last press".to_string();
-                            return ConnectionEnd::Failed(Failure::dropped(why));
+                        match end {
+                            PressEnd::Complete => {}
+                            PressEnd::GivenUp => return ConnectionEnd::GivenUp,
+                            PressEnd::Unanswered => {
+                                let why = "no answer to the last press".to_string();
+                                return ConnectionEnd::Failed(Failure::dropped(why));
+                            }
                         }
                     }
                     Some(Cmd::Stop) | None => return ConnectionEnd::Stop,

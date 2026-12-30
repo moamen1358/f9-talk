@@ -4,15 +4,17 @@
 //!   connection at all while the chosen one works.
 //! - When the service fails while F9 is held, or up to [`RESCUE_WINDOW`]
 //!   after it is let go, the press's audio goes to the other service and
-//!   that one's text is used. After that nothing late is typed: the press
-//!   is reported as lost.
+//!   that one's text is used. After that the press is reported as lost.
+//! - Only a finished text is typed, and only within [`TYPE_WITHIN`] of the
+//!   release. Otherwise nothing is typed and the user is told.
 //! - The other service then takes every press for [`REST`]. The next press
 //!   after that goes to both: the chosen one gets its chance, and if it
 //!   fails again the other one has the text already.
 //! - A failure that costs nobody a press (an idle session that ends) is no
 //!   outage. A press with sound but no text might be one, so its audio is
 //!   kept until the service has had time to fail ([`LATE_FAILURE`]).
-//! - Each outage is reported once, with the first press it touches.
+//! - Each outage is reported once, with the first press it touches, and
+//!   again when words are lost [`TELL_AGAIN`] later.
 //!
 //! None of this is stored: `config.toml` keeps the user's choice, and a
 //! Save in Settings builds a new `Failover` that starts with it.
@@ -24,8 +26,13 @@ use futures_util::FutureExt;
 use tokio::sync::{mpsc, watch};
 use tracing::{info, warn};
 
-use crate::{BackendEvent, Fault, Health, Patience, SessionResult, Stt, SttError};
+use crate::{BackendEvent, Fault, Health, Patience, PressEnd, SessionResult, Stt, SttError};
 
+/// A text is typed only this long after F9 was let go: later, another
+/// window may be open. Of 3,009 texts in the user's log 99.9% came within
+/// 2 s. Both services take kept audio at about 1.25 times real time, so a
+/// long press that moves late cannot make it.
+pub const TYPE_WITHIN: Duration = Duration::from_secs(5);
 /// How long after F9 is let go a failure can still move the press to the
 /// other service. On 30 December 2026 the errors came 2.0 to 2.1 s after.
 pub const RESCUE_WINDOW: Duration = Duration::from_millis(2500);
@@ -34,6 +41,9 @@ pub const RESCUE_WINDOW: Duration = Duration::from_millis(2500);
 const NO_REACTION: Duration = Duration::from_secs(2);
 /// A failure this long after a press without text is blamed for it.
 const LATE_FAILURE: Duration = Duration::from_secs(10);
+/// In a lasting outage, say again that nothing was typed after this. A
+/// little under the "Try again in a minute" of the message.
+const TELL_AGAIN: Duration = Duration::from_secs(45);
 /// How long the chosen service is left alone after a failure.
 pub const REST: Duration = Duration::from_secs(15 * 60);
 
@@ -51,10 +61,11 @@ pub struct Outcome {
     pub notice: Option<Notice>,
 }
 
-/// An outage, reported once.
+/// An outage, or words that were not typed.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Notice {
-    /// The services that do not work, and why.
+    /// The services that do not work, and why. Empty when the text only
+    /// came too late.
     pub failed: Vec<(&'static str, Fault)>,
     /// The service that has taken over.
     pub using: Option<&'static str>,
@@ -112,6 +123,9 @@ struct Press {
     sound: bool,
     /// Loudness of each audio frame.
     levels: Vec<f32>,
+    /// When F9 was let go; with the audio of earlier presses, the first
+    /// of those releases.
+    released_at: Instant,
     /// It has already been handed from one service to the other.
     moved: bool,
     /// The chosen service is on trial: the other one gets the audio too.
@@ -126,6 +140,7 @@ impl Press {
             audio: Vec::new(),
             sound: false,
             levels: Vec::new(),
+            released_at: Instant::now(),
             moved: false,
             trial: false,
             lost: false,
@@ -133,10 +148,24 @@ impl Press {
     }
 }
 
+/// Why there is no text for a press.
+enum Miss {
+    Failed(Fault),
+    /// The service is at work, but the text would come too late.
+    TooLate,
+}
+
 /// A press with sound that got no text, although nothing had failed yet.
 struct Kept {
     audio: Vec<u8>,
     released_at: Instant,
+}
+
+impl Kept {
+    /// Can it still move to the other service?
+    fn is_recent(&self) -> bool {
+        self.released_at.elapsed() <= RESCUE_WINDOW
+    }
 }
 
 pub struct Failover {
@@ -151,6 +180,9 @@ pub struct Failover {
     /// Belong to the service `kept_on`.
     kept: Vec<Kept>,
     kept_on: usize,
+    /// When the user was last told that something was not typed.
+    loss_told_at: Option<Instant>,
+    tell_again: Duration,
 }
 
 impl Failover {
@@ -168,6 +200,8 @@ impl Failover {
             press: None,
             kept: Vec::new(),
             kept_on: CHOSEN,
+            loss_told_at: None,
+            tell_again: TELL_AGAIN,
         }
     }
 
@@ -214,21 +248,27 @@ impl Failover {
         self.press = Some(press);
     }
 
-    /// A microphone frame, while F9 is held.
-    pub async fn audio(&mut self, pcm: &[u8]) {
-        let Some(mut press) = self.press.take() else {
-            return;
-        };
+    /// A microphone frame, while F9 is held. Returns what became of the
+    /// press before this one, when the service turns out to have failed it.
+    pub async fn audio(&mut self, pcm: &[u8]) -> Option<Outcome> {
+        let mut press = self.press.take()?;
         press.audio.extend_from_slice(pcm);
         press.levels.push(level(pcm));
         self.services[press.on].stt.send_audio(pcm).await;
         if press.trial {
             self.services[OTHER].stt.send_audio(pcm).await;
         }
+        let mut before = None;
         if let Some(fault) = self.services[press.on].failed() {
+            let can_move = self.services.len() > 1 && !press.moved;
+            if can_move && self.kept.iter().any(Kept::is_recent) {
+                // It is on its own clock, so it does not wait for F9.
+                before = self.late().await;
+            }
             self.hand_over(&mut press, fault).await;
         }
         self.press = Some(press);
+        before
     }
 
     /// F9 was let go at `released_at`: wait for the text.
@@ -237,10 +277,11 @@ impl Failover {
             return Outcome::default();
         };
         press.sound |= has_sound(&press.levels);
+        press.released_at = released_at;
         if press.trial {
-            self.finish_trial(press, released_at).await
+            self.finish_trial(press).await
         } else {
-            self.finish(press, released_at).await
+            self.finish(press).await
         }
     }
 
@@ -276,11 +317,12 @@ impl Failover {
         };
         let mut press = Press {
             sound: true,
+            released_at: self.kept.last()?.released_at,
             ..Press::new(self.kept_on)
         };
         let moved = self.hand_over(&mut press, fault).await;
         if moved && !press.audio.is_empty() {
-            return Some(self.finish(press, Instant::now()).await);
+            return Some(self.finish(press).await);
         }
         Some(self.outcome(&press, String::new()))
     }
@@ -354,12 +396,14 @@ impl Failover {
             }
             self.rest_until = None;
             press.lost |= !kept.is_empty();
+            press.sound |= press.lost;
             return false;
         }
         self.switch(press, fault);
         let mut earlier = Vec::new();
         for k in kept {
-            if k.released_at.elapsed() <= RESCUE_WINDOW {
+            if k.is_recent() {
+                press.released_at = press.released_at.min(k.released_at);
                 earlier.extend(k.audio);
             } else {
                 press.lost = true;
@@ -379,16 +423,15 @@ impl Failover {
 
     /// Get the text of a press that has ended, from the other service if
     /// need be.
-    async fn finish(&mut self, mut press: Press, released_at: Instant) -> Outcome {
-        let mut so_far = String::new();
+    async fn finish(&mut self, mut press: Press) -> Outcome {
         let text = loop {
-            match self.answer(&press, released_at).await {
+            match self.answer(&press).await {
                 Ok(text) => {
                     if text.is_empty() && press.sound && !press.moved {
                         self.kept_on = press.on;
                         self.kept.push(Kept {
                             audio: std::mem::take(&mut press.audio),
-                            released_at,
+                            released_at: press.released_at,
                         });
                     } else if !text.is_empty() {
                         self.kept.clear();
@@ -396,17 +439,17 @@ impl Failover {
                     }
                     break text;
                 }
-                Err((fault, partial)) => {
-                    if released_at.elapsed() > RESCUE_WINDOW {
-                        // Too late to type anything of this press.
+                Err(Miss::TooLate) => {
+                    press.lost = true;
+                    break String::new();
+                }
+                Err(Miss::Failed(fault)) => {
+                    if press.released_at.elapsed() > RESCUE_WINDOW {
                         press.audio.clear();
-                        so_far.clear();
-                    } else if partial.len() > so_far.len() {
-                        so_far = partial;
                     }
                     if !self.hand_over(&mut press, fault).await || press.audio.is_empty() {
                         press.lost = true;
-                        break so_far;
+                        break String::new();
                     }
                 }
             }
@@ -415,14 +458,15 @@ impl Failover {
     }
 
     /// The end of a press that both services heard.
-    async fn finish_trial(&mut self, mut press: Press, released_at: Instant) -> Outcome {
+    async fn finish_trial(&mut self, mut press: Press) -> Outcome {
         let other = self.services[OTHER].stt.clone();
         let patience = Patience {
             silent: self.timeout,
             total: self.timeout,
+            until: press.released_at + TYPE_WITHIN,
         };
         let other = tokio::spawn(async move { other.end_session(patience).await });
-        let chosen = self.answer(&press, released_at).await;
+        let chosen = self.answer(&press).await;
         if let Ok(text) = &chosen {
             if !text.is_empty() {
                 info!("{} works again", self.name(CHOSEN));
@@ -432,79 +476,90 @@ impl Failover {
             }
         }
         // No text from the chosen one: what the other one heard counts.
-        let result = other.await.ok();
-        let text = result.as_ref().map(|r| r.transcript.clone());
-        let text = text.unwrap_or_default();
-        let failed = chosen.is_err();
-        if failed || !text.is_empty() {
-            let fault = chosen.err().map_or(Fault::NotAnswering, |(f, _)| f);
-            self.switch(&mut press, fault);
-        } else {
-            // Nothing was said: the trial is still open.
-            self.close(CHOSEN);
-            press.on = OTHER;
+        let (text, end) = match other.await {
+            Ok(r) => (r.transcript, r.end),
+            Err(_) => (String::new(), PressEnd::Unanswered),
+        };
+        let heard = !text.is_empty();
+        let missed = chosen.is_err();
+        match chosen {
+            Err(Miss::Failed(fault)) => self.switch(&mut press, fault),
+            Ok(_) if heard => self.switch(&mut press, Fault::NotAnswering),
+            // Nothing was said, or there was no time: still on trial.
+            _ => {
+                self.close(CHOSEN);
+                press.on = OTHER;
+            }
         }
-        if !text.is_empty() {
+        if heard {
             self.works(OTHER);
-        } else if failed && !result.is_some_and(|r| r.complete) {
-            self.services[OTHER].note_outage(Fault::NotAnswering);
-            self.rest_until = None;
+        } else if missed && end != PressEnd::Complete {
             press.lost = true;
+            if end == PressEnd::Unanswered {
+                self.services[OTHER].note_outage(Fault::NotAnswering);
+                self.rest_until = None;
+            }
         }
         self.outcome(&press, text)
     }
 
-    /// Wait for the text of the press from the service it is on. `Err` is
-    /// a failure, with the text that had arrived by then.
-    async fn answer(&self, press: &Press, released_at: Instant) -> Result<String, (Fault, String)> {
+    /// Wait for the text of the press from the service it is on.
+    async fn answer(&self, press: &Press) -> Result<String, Miss> {
         let service = &self.services[press.on];
         let can_move = self.services.len() > 1 && !press.moved;
+        let started = Instant::now();
         let patience = Patience {
-            silent: if can_move { NO_REACTION } else { self.timeout },
-            // On trial the other service has the text by then.
-            total: if press.trial {
-                NO_REACTION
-            } else {
-                self.timeout
+            // A service that has just been given the audio of the whole
+            // press may need all the time there is.
+            silent: match (can_move, press.moved) {
+                (true, _) => NO_REACTION,
+                (false, true) => TYPE_WITHIN,
+                (false, false) => self.timeout,
             },
+            total: match (press.trial, press.moved) {
+                // The other service has the text by then.
+                (true, _) => RESCUE_WINDOW,
+                (false, true) => TYPE_WITHIN,
+                (false, false) => self.timeout,
+            },
+            until: press.released_at + TYPE_WITHIN,
         };
-        let give_up_at = tokio::time::Instant::now() + NO_REACTION;
         let failure = async {
             let mut health = service.health.clone();
             let mut later = service.health.clone();
-            let fresh = |h: &Health| h.failures > service.seen;
             if can_move {
-                let _ = health.wait_for(fresh).await;
+                let _ = health.wait_for(|h| h.failures > service.seen).await;
             } else {
                 // Nobody else to ask: leave the connection the time for
                 // one more try, unless trying again is pointless.
                 tokio::select! {
                     _ = health.wait_for(|h| {
-                        fresh(h) && h.fault.is_some_and(|f| !f.is_temporary())
+                        h.failures > service.seen && h.fault.is_some_and(|f| !f.is_temporary())
                     }) => {}
                     _ = async {
-                        let _ = later.wait_for(|h| h.fault.is_some()).await;
-                        tokio::time::sleep_until(give_up_at).await;
+                        tokio::time::sleep_until((started + NO_REACTION).into()).await;
+                        let _ = later.wait_for(|h| !h.open && h.retry_at.is_some()).await;
                     } => {}
                 }
             }
-            let fault = service.health.borrow().fault;
-            fault.unwrap_or(Fault::NotAnswering)
         };
-        tokio::select! {
+        let end = tokio::select! {
             biased;
             r = service.stt.end_session(patience) => {
-                let SessionResult { transcript, complete, .. } = r;
-                let too_late = !can_move || released_at.elapsed() > RESCUE_WINDOW;
-                if complete || (too_late && !transcript.is_empty()) {
-                    Ok(transcript)
-                } else {
-                    let fault = service.health.borrow().fault;
-                    Err((fault.unwrap_or(Fault::NotAnswering), transcript))
+                let SessionResult { transcript, end, .. } = r;
+                if end == PressEnd::Complete {
+                    return Ok(transcript);
                 }
+                end
             }
-            fault = failure => Err((fault, service.stt.text_so_far())),
+            _ = failure => PressEnd::Unanswered,
+        };
+        let health = service.health.borrow();
+        let unreachable = !health.open && started.elapsed() >= NO_REACTION;
+        if end == PressEnd::GivenUp && !unreachable {
+            return Err(Miss::TooLate);
         }
+        Err(Miss::Failed(health.fault.unwrap_or(Fault::NotAnswering)))
     }
 
     /// Service `i` gave text: its outage is over.
@@ -518,15 +573,30 @@ impl Failover {
         }
     }
 
-    fn outcome(&mut self, press: &Press, text: String) -> Outcome {
+    /// The last look at a text before it is typed.
+    fn outcome(&mut self, press: &Press, mut text: String) -> Outcome {
         let service = self.name(press.on);
+        let mut lost = press.lost;
+        if !text.is_empty() && press.released_at.elapsed() > TYPE_WITHIN {
+            warn!("the text came too late to be typed");
+            text.clear();
+            lost = true;
+        }
         let typed = !text.is_empty();
-        let news = |s: &Service| s.outage.as_ref().is_some_and(|o| !o.told);
+        let up = self.services[press.on].outage.is_none();
+
         // A press without sound has nothing to miss: the first one with
         // sound brings the news.
-        let tell = (press.sound || typed) && self.services.iter().any(news);
-        let notice = tell.then(|| {
-            let up = self.services[press.on].outage.is_none();
+        let news = |s: &Service| s.outage.as_ref().is_some_and(|o| !o.told);
+        let outage_is_news = (press.sound || typed) && self.services.iter().any(news);
+        let loss_is_news = lost
+            && press.sound
+            && self.loss_told_at.map_or(true, |at| {
+                // In an outage the user knows; otherwise the last message
+                // covers the presses made before it.
+                at.elapsed() > self.tell_again || (up && press.released_at > at)
+            });
+        let notice = (outage_is_news || loss_is_news).then(|| {
             let mut failed = Vec::new();
             for s in &mut self.services {
                 if let Some(o) = &mut s.outage {
@@ -535,12 +605,15 @@ impl Failover {
                 }
             }
             Notice {
+                using: (up && !failed.is_empty()).then_some(service),
                 failed,
-                using: up.then_some(service),
                 typed,
-                lost: press.lost,
+                lost: lost || !typed,
             }
         });
+        if notice.as_ref().is_some_and(|n| n.lost) {
+            self.loss_told_at = Some(Instant::now());
+        }
         Outcome {
             text,
             service,
@@ -627,7 +700,7 @@ mod tests {
         let mut tick = tokio::time::interval(Duration::from_millis(25));
         for frame in pcm.chunks(800) {
             tick.tick().await;
-            f.audio(frame).await;
+            assert_eq!(f.audio(frame).await, None);
         }
     }
 
@@ -778,16 +851,204 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn presses_before_the_failure_are_typed_together_and_once() {
+    async fn a_press_before_the_failure_is_typed_first_and_once() {
         let failing = cancelling(1900).await;
         let healthy = deepgram().await;
         let mut f = started(aai(&failing), Some(dg(&healthy))).await;
         // Released at 0.5 s, no text at 1.2 s, F9 down again at once; the
         // failure lands in the second press, 1.4 s after the first.
         assert_eq!(dictate(&mut f, 500).await.text, "");
-        let second = dictate(&mut f, 1200).await;
-        assert_eq!(second.text, "heard 54400"); // 0.5 s + 1.2 s
-        assert!(!second.notice.unwrap().lost);
+        f.press().await;
+        let mut first = None;
+        let mut tick = tokio::time::interval(Duration::from_millis(25));
+        for frame in voice(1200).chunks(800) {
+            tick.tick().await;
+            first = first.or(f.audio(frame).await);
+        }
+        let first = first.expect("the first press was not rescued");
+        assert_eq!(first.text, "heard 16000");
+        assert_eq!(first.notice, Some(moved("assemblyai", "deepgram")));
+        let second = f.release(Instant::now()).await;
+        assert_eq!((second.text.as_str(), second.notice), ("heard 38400", None));
+    }
+
+    /// Works through the audio of a press at 1.25 times real time, as both
+    /// services document, and sends what it has on the way.
+    async fn throttled_deepgram() -> MockServer {
+        spawn_mock(
+            |_| vec![],
+            |ctx: &Ctx, msg: &MockIn| match msg {
+                MockIn::Text(t) if t.contains("Finalize") => {
+                    let ms = (ctx.audio_bytes / 40) as u64;
+                    let piece = dg_final("half")
+                        .replace("\"from_finalize\":true", "\"from_finalize\":false");
+                    let mut replies: Vec<Reply> = (1..ms / 500)
+                        .map(|i| text_after(i * 500, piece.clone()))
+                        .collect();
+                    replies.push(text_after(ms, dg_final("the end")));
+                    replies
+                }
+                _ => vec![],
+            },
+        )
+        .await
+    }
+
+    fn not_typed(failed: &[&'static str], using: Option<&'static str>) -> Notice {
+        Notice {
+            failed: failed.iter().map(|s| (*s, Fault::NotAnswering)).collect(),
+            using,
+            typed: false,
+            lost: true,
+        }
+    }
+
+    /// Eight seconds, handed over at the release: Deepgram would need 6.4.
+    #[tokio::test]
+    async fn a_press_the_other_service_cannot_finish_in_time_is_not_typed() {
+        let failing = cancelling(7900).await;
+        let slow = throttled_deepgram().await;
+        let mut f = started(aai(&failing), Some(dg(&slow))).await;
+        hold(&mut f, 8000).await;
+        let released = Instant::now();
+        let o = f.release(released).await;
+        assert_eq!(o.text, "");
+        assert_eq!(o.notice, Some(not_typed(&["assemblyai"], Some("deepgram"))));
+        assert!(released.elapsed() < Duration::from_millis(5200));
+        // Deepgram is fine: the next press stays there, and nothing of the
+        // old one turns up in it.
+        let next = dictate(&mut f, 1000).await;
+        assert_eq!((next.text.as_str(), next.service), ("the end", "deepgram"));
+        assert_eq!(next.notice, None);
+        assert_eq!((slow.connection_count(), slow.most_open()), (2, 1));
+        assert_eq!(failing.connection_count(), 1);
+    }
+
+    /// A failure 2.4 s after the release, then a slow second service.
+    #[tokio::test]
+    async fn nothing_is_typed_after_the_limit() {
+        let failing = cancelling(2900).await;
+        let slow = spawn_mock(
+            |_| vec![],
+            |_, msg: &MockIn| match msg {
+                MockIn::Text(t) if t.contains("Finalize") => {
+                    vec![text_after(3700, dg_final("too late"))]
+                }
+                _ => vec![],
+            },
+        )
+        .await;
+        let mut f = started(aai(&failing), Some(dg(&slow))).await;
+        assert_eq!(dictate(&mut f, 500).await.text, "");
+        let o = idle(&mut f, 5000).await.expect("the failure was missed");
+        assert_eq!(o.text, "");
+        assert_eq!(o.notice, Some(not_typed(&["assemblyai"], Some("deepgram"))));
+    }
+
+    /// The chosen service writes along but does not finish.
+    #[tokio::test]
+    async fn an_unfinished_text_of_a_slow_service_is_not_typed() {
+        let slow = || async {
+            spawn_mock(
+                |_| vec![text_after(5, AAI_BEGIN)],
+                |ctx: &Ctx, msg: &MockIn| match msg {
+                    MockIn::Audio(_) if ctx.audio_bytes == 1600 => vec![text_after(
+                        5,
+                        r#"{"type":"Turn","turn_order":0,"end_of_turn":false,"transcript":"half a"}"#,
+                    )],
+                    _ => vec![],
+                },
+            )
+            .await
+        };
+        let healthy = deepgram().await;
+        let (one, two) = (slow().await, slow().await);
+        let mut alone = started(aai(&one), None).await;
+        let mut backed = started(aai(&two), Some(dg(&healthy))).await;
+        let (a, b) = tokio::join!(dictate(&mut alone, 500), dictate(&mut backed, 500));
+        assert_eq!((a.text.as_str(), b.text.as_str()), ("", ""));
+        assert_eq!(a.notice, Some(not_typed(&["assemblyai"], None)));
+        assert_eq!(b.notice, Some(not_typed(&["assemblyai"], Some("deepgram"))));
+        assert_eq!(healthy.connection_count(), 0);
+    }
+
+    /// A press that waited too long behind others: its text is not used,
+    /// the service is not blamed, and the next press starts clean.
+    #[tokio::test]
+    async fn a_press_that_waited_too_long_is_told_and_not_typed() {
+        let chosen = assemblyai().await;
+        let other = deepgram().await;
+        let mut f = started(aai(&chosen), Some(dg(&other))).await;
+        for age in [4950, 9000] {
+            hold(&mut f, 300).await;
+            let old = f.release(Instant::now() - Duration::from_millis(age)).await;
+            assert_eq!(old.text, "");
+            // Both were released before the first message.
+            let told = (age == 4950).then(|| not_typed(&[], None));
+            assert_eq!(old.notice, told);
+        }
+        let next = dictate(&mut f, 500).await;
+        assert_eq!((next.text.as_str(), next.notice), ("heard 16000", None));
+        assert_eq!(other.connection_count(), 0);
+        assert_eq!(chosen.most_open(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_lasting_outage_is_told_again_after_a_while() {
+        let nowhere = "ws://127.0.0.1:1/";
+        let mut f = started(aai_at(nowhere), Some(dg_at(nowhere))).await;
+        f.tell_again = Duration::from_millis(3500);
+        let down = Some(not_typed(&["assemblyai", "deepgram"], None));
+        assert_eq!(dictate(&mut f, 300).await.notice, down);
+        assert_eq!(dictate(&mut f, 300).await.notice, None);
+        assert_eq!(dictate(&mut f, 300).await.notice, down);
+    }
+
+    /// One key: the session breaks in the press, the next one hears no
+    /// words in it.
+    #[tokio::test]
+    async fn with_one_key_it_always_says_that_nothing_was_typed() {
+        let server = spawn_mock(
+            |connection| {
+                let mut replies = vec![text_after(5, AAI_BEGIN)];
+                if connection == 0 {
+                    replies.extend(fail_after(300, AAI_CANCELLED, 3005));
+                }
+                replies
+            },
+            |_, _| vec![],
+        )
+        .await;
+        let mut f = started(aai(&server), None).await;
+        let o = dictate(&mut f, 1500).await;
+        assert_eq!((o.text.as_str(), server.connection_count()), ("", 2));
+        assert_eq!(o.notice, Some(not_typed(&["assemblyai"], None)));
+    }
+
+    /// One key: an idle session was cancelled, then he coughs.
+    #[tokio::test]
+    async fn an_old_failure_is_not_taken_for_a_new_one() {
+        let server = spawn_mock(
+            |connection| {
+                let mut replies = vec![text_after(5, AAI_BEGIN)];
+                if connection == 0 {
+                    replies.extend(fail_after(100, AAI_CANCELLED, 3005));
+                }
+                replies
+            },
+            |ctx: &Ctx, msg: &MockIn| match msg {
+                MockIn::Audio(_) if ctx.audio_bytes == 1600 => {
+                    vec![text_after(100, r#"{"type":"SpeechStarted"}"#)]
+                }
+                _ => vec![],
+            },
+        )
+        .await;
+        let mut f = started(aai(&server), None).await;
+        assert_eq!(idle(&mut f, 400).await, None);
+        let o = dictate(&mut f, 500).await;
+        assert_eq!((o.text.as_str(), o.notice), ("", None));
+        assert_eq!(server.connection_count(), 2);
     }
 
     #[tokio::test]

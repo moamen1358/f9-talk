@@ -30,7 +30,9 @@ use url::Url;
 use f9_talk_core::FRAME_BYTES;
 
 use crate::connection::{Heard, Link, Protocol};
-use crate::{BackendEvent, Fault, Health, Patience, SessionResult, Stt, SttError, STT_SAMPLE_RATE};
+use crate::{
+    BackendEvent, Fault, Health, Patience, PressEnd, SessionResult, Stt, SttError, STT_SAMPLE_RATE,
+};
 
 pub const DEFAULT_ENDPOINT: &str = "wss://api.deepgram.com/v1/listen";
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(8);
@@ -219,7 +221,7 @@ impl Stt for Deepgram {
     async fn end_session(&self, patience: Patience) -> SessionResult {
         let started = Instant::now();
         let wire = &self.link.proto;
-        let mut end = self.link.finalize();
+        let mut ending = self.link.finalize();
         loop {
             // Register interest before reading the state so a reply that
             // lands in between still wakes us.
@@ -229,7 +231,7 @@ impl Stt for Deepgram {
                 (st.done, !st.finals.is_empty())
             };
             if done {
-                end.answered = true;
+                ending.end = PressEnd::Complete;
                 break;
             }
             let limit = if heard {
@@ -237,22 +239,26 @@ impl Stt for Deepgram {
             } else {
                 patience.silent.min(patience.total)
             };
-            let deadline = started + limit;
-            if Instant::now() >= deadline {
-                warn!("deepgram: no Finalize reply within {limit:?}");
+            let deadline = patience.until.min(started + limit);
+            let now = Instant::now();
+            if now >= deadline {
+                if now < patience.until {
+                    ending.end = PressEnd::Unanswered;
+                }
+                warn!("deepgram: no Finalize reply within {:?}", started.elapsed());
                 break;
             }
             let _ = tokio::time::timeout_at(deadline.into(), changed).await;
         }
+        let transcript = match ending.end {
+            PressEnd::Complete => wire.press.lock().finals.join(" "),
+            _ => String::new(),
+        };
         SessionResult {
-            transcript: self.text_so_far(),
+            transcript,
             finalize_latency: started.elapsed(),
-            complete: end.answered,
+            end: ending.end,
         }
-    }
-
-    fn text_so_far(&self) -> String {
-        self.link.proto.press.lock().finals.join(" ")
     }
 
     fn health(&self) -> watch::Receiver<Health> {
