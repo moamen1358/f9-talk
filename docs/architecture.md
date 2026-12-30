@@ -89,8 +89,8 @@ included, so the session is not held open forever:
 - A press with no open session reconnects at once (socket ~0.3 s,
   `Begin` ~0.9 s). The press's audio is kept from its first frame and
   sent as soon as the socket opens, so no word is lost.
-- If the socket drops mid-press, the whole press's audio is replayed
-  into a new session.
+- If the socket drops mid-press and there is no second service, the
+  whole press's audio is replayed into a new session.
 - Audio goes out in 50 ms frames (two 25 ms mic frames): the server
   closes the socket (code 3007) on frames shorter than 50 ms, so the
   last odd frame of a press is padded with silence.
@@ -103,13 +103,39 @@ included, so the session is not held open forever:
   tokenizing model. Works correctly, ..."); now one press is one turn,
   ended by `ForceEndpoint`, and comes back as one sentence.
 
+### When a service fails
+
+Both services run on one connection task (`crates/stt/src/connection.rs`);
+`crates/stt/src/failover.rs` puts the other service, if it has a key,
+behind the chosen one:
+
+- A press whose service reports an error, drops the connection, refuses
+  the key, or does not react within 2 s of the release goes to the other
+  service with all its audio, while F9 is held or up to 2.5 s after. Later
+  than that nothing is typed and the user is asked to say it again.
+- A press with sound but no text might be such a failure in the making
+  (AssemblyAI has cancelled sessions 5 s after they began), so its audio
+  is kept for 10 s. An idle session that ends is no failure.
+- The other service then takes every press for 15 minutes. The next press
+  goes to both: if the chosen one answers it is back in use, if not the
+  other one already has the text. As a stand-in, a service closes its
+  connection 60 s after the last press.
+- Tries wait about 0.5, 1, 2, 4, up to 30 s, with one connection at a time
+  to a service. With no second key the press is given up 2 s after the
+  release.
+- Each outage is one desktop notification
+  (`org.freedesktop.Notifications`, `crates/app/src/notify.rs`).
+- Nothing of this is stored; Save in Settings starts with the chosen
+  service again.
+
 ### Trying a clip without the mic
 
 `f9-talk simulate <clip.wav> [--backend assemblyai|deepgram] [--warm-ms N]`
 streams a 16 kHz mono WAV through the backend at real-time pace, the way
 the mic loop does while F9 is held, and prints the text that would be
-typed plus `release_to_text_ms` as one JSON line. The end-to-end tests
-use it:
+typed plus `release_to_text_ms` as one JSON line, and the notification
+that would be shown. `--assemblyai-url` and `--deepgram-url` point it at
+a fake server. The end-to-end tests use it:
 
 ```bash
 cargo test -p f9-talk --test e2e_dictation -- --ignored --nocapture
@@ -147,9 +173,11 @@ and shows "works" or the service's own error with its HTTP status.
 
 ## Reliability mechanisms
 
-- WebSocket auto-reconnect on socket close and on send failures.
-  Backoff resets after a healthy connection drops. AssemblyAI reconnects
-  only when a press needs it (see above).
+- WebSocket auto-reconnect on socket close and on send failures, with
+  growing waits that start over once the service has given text.
+  AssemblyAI reconnects only when a press needs it (see above).
+- Sent audio that is not acknowledged for 3 s (`TCP_USER_TIMEOUT`) ends
+  the connection, so a dropped network is noticed during the press.
 - Mic auto-restart on cpal stream errors with the same backoff.
 - Wake-from-suspend detection via 5 s polling that flags clock drift
   greater than 30 s and reconnects the STT client.
@@ -208,6 +236,7 @@ sudo dpkg -i target/debian/f9-talk_*.deb
 | Missing spaces / wrong characters when typing | The AppImage bundles `wl-clipboard`; for a source build install it (`sudo apt install wl-clipboard`). The typer then pastes the whole transcript at once: layout-independent, no dropped keystrokes. Without it the fallback is per-key injection, which some compositors mangle. |
 | Indicator on the wrong height / overlapping app bars | Raise it with `--indicator-margin <px>` (default 20). |
 | Indicator appears on the wrong monitor | The Wayland overlay is rebuilt each press onto the focused output; click into the target app first so it holds focus when you press F9. |
+| "... is not answering" notification | The speech service failed. With a key for both services F9 Talk goes on with the other one; without, wait a minute or save a second key in Settings. |
 | `no speech detected` in the log | The service heard no words. Check the microphone: the red wave should move while you speak. |
 | Settings shows "Does not work: HTTP 401" or "HTTP 404: Invalid API key" | The key is wrong or was copied with a missing character: copy it again from the service's dashboard. |
 | The text is not typed into one particular app | On Wayland the text is pasted with Ctrl+Shift+V; an app that uses that shortcut for something else does not receive it. |

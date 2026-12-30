@@ -18,10 +18,12 @@ use crate::{ipc, settings_ui, tidy_transcript};
 /// hand keyboard focus back to the user's app before anything is typed.
 const FOCUS_SETTLE: Duration = Duration::from_millis(100);
 
+type TypeText = dyn FnMut(&str) -> anyhow::Result<()> + Send;
+
 /// What the loop does to the desktop, and how it gets its speech services
 /// (tests swap all of it).
 pub struct Hooks {
-    pub type_text: Box<dyn FnMut(&str) -> anyhow::Result<()> + Send>,
+    pub type_text: Box<TypeText>,
     pub notify: Box<dyn Fn(&Notice) + Send>,
     /// Build the speech services from the settings and keys as they are
     /// now. `None` when there is no key.
@@ -281,13 +283,15 @@ mod tests {
     use crate::config::{Backend, Settings};
     use crate::notify;
 
+    type Lines = Arc<Mutex<Vec<String>>>;
+
     /// The loop with a fake key, microphone, keyboard and screen.
     struct Bench {
         keys: mpsc::Sender<HotkeyEvent>,
         mic: mpsc::Sender<Frame>,
         control: mpsc::Sender<ipc::Control>,
-        typed: Arc<Mutex<Vec<String>>>,
-        told: Arc<Mutex<Vec<String>>>,
+        typed: Lines,
+        told: Lines,
         builds: Arc<AtomicUsize>,
     }
 
@@ -296,11 +300,7 @@ mod tests {
             let (keys, hotkey_rx) = mpsc::channel(8);
             let (mic, frame_rx) = mpsc::channel(64);
             let (control, control_rx) = mpsc::channel(8);
-            let (typed, told, builds): (Arc<Mutex<Vec<String>>>, Arc<Mutex<Vec<String>>>, _) = (
-                Arc::default(),
-                Arc::default(),
-                Arc::new(AtomicUsize::new(0)),
-            );
+            let (typed, told, builds) = (Lines::default(), Lines::default(), Arc::default());
             let endpoints = crate::Endpoints {
                 assemblyai: Some(aai.url.clone()),
                 deepgram: Some(dg.url.clone()),
@@ -312,7 +312,8 @@ mod tests {
                 backend,
                 ..Settings::default()
             };
-            let (typed_c, told_c, builds_c) = (typed.clone(), told.clone(), builds.clone());
+            let (typed_c, told_c) = (typed.clone(), told.clone());
+            let builds_c: Arc<AtomicUsize> = Arc::clone(&builds);
             let hooks = Hooks {
                 type_text: Box::new(move |t| {
                     typed_c.lock().push(t.to_string());
@@ -406,6 +407,21 @@ mod tests {
         sleep(400).await;
         assert_eq!(b.builds.load(Ordering::SeqCst), 2);
         assert_eq!(aai.connection_count(), 2);
+    }
+
+    /// He presses again right after the failure, while the first press is
+    /// on its way to the other service: both are typed, once, in order.
+    #[tokio::test]
+    async fn a_press_during_the_rescue_waits_its_turn() {
+        let (aai, dg) = (cancelling(2500).await, deepgram().await);
+        let b = Bench::new(Backend::AssemblyAi, &aai, &dg);
+        b.press(1000).await;
+        sleep(1600).await;
+        assert!(b.typed().is_empty());
+        b.press(600).await;
+        sleep(500).await;
+        assert_eq!(b.typed(), ["heard 32000", "heard 19200"]);
+        assert_eq!(b.told().len(), 1);
     }
 
     #[tokio::test]

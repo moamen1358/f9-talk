@@ -13,6 +13,7 @@ Hold **F9**, speak, release: your words are typed into the app you are working i
 - **Your words, spelled right.** A key-terms list for names, products and jargon (GitHub, Kubernetes, `.env`, your colleagues' names).
 - **One clean sentence per press.** Pause to think mid-sentence and it still comes back as one naturally punctuated sentence.
 - **Bring your own key.** No account, no F9 Talk server: your audio goes from your computer straight to the service you pick.
+- **A second service behind the first.** With a key for both, a dictation that one service fails to answer goes to the other, and a notification tells you.
 - **Small.** One Rust binary, shipped as a single AppImage. A red dot at the bottom of the screen shows it is running.
 
 ## Bring your own key
@@ -134,7 +135,7 @@ To make a flag permanent, edit `Exec=` in `~/.config/autostart/f9-talk.desktop`.
 
 ## Privacy
 
-Audio leaves your computer only while F9 is held: it is streamed over TLS to the service you chose and never written to disk.
+Audio leaves your computer only while F9 is held: it is streamed over TLS to the service you chose, or to the other one when that one fails and you saved a key for both, and never written to disk.
 Keys are never logged.
 Each dictation's text is logged to your own user journal (`journalctl --user -t f9-talk`), which stays on your computer.
 See [SECURITY.md](SECURITY.md).

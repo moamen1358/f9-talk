@@ -872,6 +872,32 @@ mod tests {
         assert_eq!(st.final_text(), "");
     }
 
+    /// 30 December 2026, 11:14:40: F9 was let go just as the socket opened
+    /// and the session began 0.7 s later, too late for the quiet window.
+    #[test]
+    fn the_quiet_window_starts_when_the_session_begins() {
+        let t0 = Instant::now();
+        let deadline = t0 + Duration::from_secs(4);
+        let mut st = PressState {
+            force_sent_at: Some(t0),
+            ..PressState::default()
+        };
+        let t700 = t0 + Duration::from_millis(700);
+        assert_eq!(
+            decide_at(&st, t700, deadline),
+            Decision::WaitUntil(deadline)
+        );
+        apply(&mut st, BEGIN, t700);
+        assert_eq!(
+            decide_at(&st, t700, deadline),
+            Decision::WaitUntil(t700 + QUIET_AFTER_FORCE)
+        );
+        // A service that never begins the session has failed.
+        let silent = t0 + Duration::from_secs(2);
+        let mute = PressState::default();
+        assert_eq!(decide(&mute, silent, silent, deadline), Decision::TimedOut);
+    }
+
     #[test]
     fn speech_without_words_ends_after_the_grace() {
         let t0 = Instant::now();

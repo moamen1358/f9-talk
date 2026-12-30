@@ -197,15 +197,15 @@ impl Failover {
             }
             None => Press::new(CHOSEN),
         };
-        if press.on != self.kept_on || press.trial {
-            self.kept.clear();
-        }
         if !press.trial && self.services.len() > 1 {
             let (on, to) = (press.on, 1 - press.on);
             if !self.services[on].ready() && self.services[to].ready() {
                 let fault = self.services[on].health.borrow().fault;
                 self.switch(&mut press, fault.unwrap_or(Fault::NotAnswering));
             }
+        }
+        if press.on != self.kept_on || press.trial {
+            self.kept.clear();
         }
         self.open(press.on).await;
         if press.trial {
@@ -397,7 +397,11 @@ impl Failover {
                     break text;
                 }
                 Err((fault, partial)) => {
-                    if partial.len() > so_far.len() {
+                    if released_at.elapsed() > RESCUE_WINDOW {
+                        // Too late to type anything of this press.
+                        press.audio.clear();
+                        so_far.clear();
+                    } else if partial.len() > so_far.len() {
                         so_far = partial;
                     }
                     if !self.hand_over(&mut press, fault).await || press.audio.is_empty() {
@@ -457,7 +461,12 @@ impl Failover {
         let can_move = self.services.len() > 1 && !press.moved;
         let patience = Patience {
             silent: if can_move { NO_REACTION } else { self.timeout },
-            total: self.timeout,
+            // On trial the other service has the text by then.
+            total: if press.trial {
+                NO_REACTION
+            } else {
+                self.timeout
+            },
         };
         let give_up_at = tokio::time::Instant::now() + NO_REACTION;
         let failure = async {
@@ -740,6 +749,32 @@ mod tests {
         assert_eq!(healthy.connection_count(), 0);
         let next = dictate(&mut f, 500).await;
         assert_eq!((next.text.as_str(), next.notice), ("heard 16000", None));
+    }
+
+    /// The service was writing (a partial had come), then failed 3 s after
+    /// F9 was let go: by now another window may be open.
+    #[tokio::test]
+    async fn a_half_finished_text_is_not_typed_late() {
+        let failing = spawn_mock(
+            |_| vec![text_after(5, AAI_BEGIN)],
+            |_, msg| match msg {
+                MockIn::Text(t) if t.contains("ForceEndpoint") => {
+                    let partial = r#"{"type":"Turn","turn_order":0,"end_of_turn":false,"transcript":"half a"}"#;
+                    let mut replies = vec![text_after(50, partial)];
+                    replies.extend(fail_after(3000, AAI_CANCELLED, 3005));
+                    replies
+                }
+                _ => vec![],
+            },
+        )
+        .await;
+        let healthy = deepgram().await;
+        let mut f = started(aai(&failing), Some(dg(&healthy))).await;
+        let o = dictate(&mut f, 500).await;
+        assert_eq!(o.text, "");
+        assert!(o.notice.unwrap().lost);
+        assert_eq!(healthy.connection_count(), 0);
+        assert_eq!(dictate(&mut f, 300).await.text, "heard 9600");
     }
 
     #[tokio::test]

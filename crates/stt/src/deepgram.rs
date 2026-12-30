@@ -385,6 +385,31 @@ mod tests {
         assert!(result.finalize_latency >= Duration::from_millis(480));
     }
 
+    /// As a stand-in it closes when idle, and the next press opens it again
+    /// without losing audio.
+    #[tokio::test]
+    async fn a_stand_in_closes_when_idle() {
+        let server = crate::test_support::deepgram().await;
+        let dg = Deepgram::new(
+            "test-key",
+            Config {
+                endpoint: server.url.clone(),
+                warm_secs: 1,
+                ..Config::default()
+            },
+        )
+        .unwrap();
+        let (tx, _rx) = mpsc::channel(8);
+        dg.start(tx).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(1300)).await;
+        assert_eq!(server.texts(), [r#"{"type":"CloseStream"}"#]);
+        dg.begin_session().await;
+        dg.send_audio(&[0u8; 8000]).await;
+        let result = dg.end_session(patience(3000)).await;
+        assert_eq!(result.transcript, "heard 8000");
+        assert_eq!((server.connection_count(), server.most_open()), (2, 1));
+    }
+
     fn text_of(payload: &str) -> Option<String> {
         parse_final(payload).and_then(|f| f.transcript)
     }
